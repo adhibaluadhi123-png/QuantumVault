@@ -9,3 +9,6 @@ pub mod key_derivation;
 
 #[path = "../pqc-engine/src/encryption.rs"]
 pub mod encryption;
+
+#[path = "../pqc-engine/src/encrypted_file.rs"]
+pub mod encrypted_file;

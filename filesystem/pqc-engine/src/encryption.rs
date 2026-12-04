@@ -1,4 +1,4 @@
-
+use serde::{Deserialize, Serialize};
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm,
@@ -9,6 +9,7 @@ use rand::{rngs::OsRng, RngCore};
 
 const NONCE_LENGTH: usize = 12;
 
+#[derive(Serialize, Deserialize)]
 pub struct EncryptedData {
     pub nonce: [u8; NONCE_LENGTH],
     pub ciphertext: Vec<u8>,
