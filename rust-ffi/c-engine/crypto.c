@@ -1,5 +1,7 @@
 
+#define _DEFAULT_SOURCE
 #include "crypto.h"
+#include <string.h>
 #include <oqs/oqs.h>
 
 /* Existing FFI practice functions */
@@ -325,6 +327,6 @@ int32_t crypto_mldsa65_verify(
 
 void crypto_secure_cleanse(uint8_t *data, size_t len) {
     if (data != NULL && len > 0) {
-        OQS_MEM_cleanse(data, len);
+        explicit_bzero(data, len);
     }
 }

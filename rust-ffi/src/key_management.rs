@@ -1,4 +1,7 @@
-use crate::safe::{CryptoError, MlKem768KeyPair, mlkem768_get_sizes};
+use crate::safe::{
+    CryptoError, MlDsa65KeyPair, MlKem768KeyPair,
+    mldsa65_get_sizes, mlkem768_get_sizes,
+};
 
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
@@ -12,6 +15,7 @@ use zeroize::Zeroizing;
 
 const PRIVATE_MAGIC: &[u8; 8] = b"QVKEY001";
 const KEYPAIR_MAGIC: &[u8; 8] = b"QVKEY002";
+const MLDSA_KEYPAIR_MAGIC: &[u8; 8] = b"QVKEY003";
 const VERSION: u8 = 1;
 
 const SALT_LEN: usize = 16;
@@ -272,14 +276,123 @@ pub fn unprotect_keypair(
     let header = &container[..keypair_header_len];
     let encrypted_secret = &container[keypair_header_len..];
 
-    let secret_key = decrypt_payload(encrypted_secret, passphrase, salt, nonce, header)?;
+    let mut secret_key = decrypt_payload(encrypted_secret, passphrase, salt, nonce, header)?;
 
     if secret_key.len() != secret_len {
         return Err(KeyManagementError::InvalidKeyPair);
     }
 
-    MlKem768KeyPair::from_parts(public_key.to_vec(), secret_key.to_vec())
+    let secret_key = std::mem::take(&mut *secret_key);
+    MlKem768KeyPair::from_parts(public_key.to_vec(), secret_key)
         .map_err(|_| KeyManagementError::InvalidKeyPair)
+}
+
+
+/// Protects an ML-DSA-65 signing keypair using a passphrase.
+pub fn protect_mldsa65_keypair(
+    keypair: &MlDsa65KeyPair,
+    passphrase: &[u8],
+) -> Result<Vec<u8>, KeyManagementError> {
+    if passphrase.is_empty() {
+        return Err(KeyManagementError::EmptyPassphrase);
+    }
+
+    let (public_len, secret_len, _) = mldsa65_get_sizes()?;
+
+    if keypair.public_key.len() != public_len
+        || keypair.secret_key_bytes().len() != secret_len
+    {
+        return Err(KeyManagementError::InvalidKeyPair);
+    }
+
+    let (salt, nonce) = generate_salt_and_nonce()?;
+
+    let mut header = Vec::new();
+    header.extend_from_slice(MLDSA_KEYPAIR_MAGIC);
+    header.push(VERSION);
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&nonce);
+    header.extend_from_slice(&keypair.public_key);
+
+    let encrypted = encrypt_payload(
+        keypair.secret_key_bytes(),
+        passphrase,
+        &salt,
+        &nonce,
+        &header,
+    )?;
+
+    let mut output = header;
+    output.extend_from_slice(&encrypted);
+
+    Ok(output)
+}
+
+/// Restores an ML-DSA-65 signing keypair from an authenticated container.
+pub fn unprotect_mldsa65_keypair(
+    container: &[u8],
+    passphrase: &[u8],
+) -> Result<MlDsa65KeyPair, KeyManagementError> {
+    if passphrase.is_empty() {
+        return Err(KeyManagementError::EmptyPassphrase);
+    }
+
+    let (public_len, secret_len, _) = mldsa65_get_sizes()?;
+
+    let keypair_header_len = HEADER_LEN + public_len;
+    let expected_len = keypair_header_len + secret_len + TAG_LEN;
+
+    if container.len() != expected_len {
+        return Err(KeyManagementError::InvalidFormat);
+    }
+
+    if &container[..8] != MLDSA_KEYPAIR_MAGIC || container[8] != VERSION {
+        return Err(KeyManagementError::InvalidFormat);
+    }
+
+    let salt_start = 9;
+    let salt_end = salt_start + SALT_LEN;
+    let nonce_start = salt_end;
+    let nonce_end = nonce_start + NONCE_LEN;
+
+    let salt = &container[salt_start..salt_end];
+    let nonce = &container[nonce_start..nonce_end];
+
+    let public_key = &container[HEADER_LEN..keypair_header_len];
+    let header = &container[..keypair_header_len];
+    let encrypted_secret = &container[keypair_header_len..];
+
+    let mut secret_key =
+        decrypt_payload(encrypted_secret, passphrase, salt, nonce, header)?;
+
+    if secret_key.len() != secret_len {
+        return Err(KeyManagementError::InvalidKeyPair);
+    }
+
+    let secret_key = std::mem::take(&mut *secret_key);
+    MlDsa65KeyPair::from_parts(public_key.to_vec(), secret_key)
+        .map_err(|_| KeyManagementError::InvalidKeyPair)
+}
+
+/// Saves a passphrase-protected ML-DSA-65 keypair.
+pub fn protect_mldsa65_keypair_file(
+    keypair: &MlDsa65KeyPair,
+    passphrase: &[u8],
+    output_path: impl AsRef<Path>,
+) -> Result<(), KeyManagementError> {
+    let container = protect_mldsa65_keypair(keypair, passphrase)?;
+    write_new_file(&container, output_path)
+}
+
+/// Loads and unlocks an ML-DSA-65 keypair from a file.
+pub fn unprotect_mldsa65_keypair_file(
+    input_path: impl AsRef<Path>,
+    passphrase: &[u8],
+) -> Result<MlDsa65KeyPair, KeyManagementError> {
+    let container =
+        fs::read(input_path).map_err(|_| KeyManagementError::FileOperationFailed)?;
+
+    unprotect_mldsa65_keypair(&container, passphrase)
 }
 
 /// Writes encrypted data without overwriting an existing file.
@@ -346,7 +459,61 @@ pub fn unprotect_keypair_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::safe::{mlkem768_decapsulate, mlkem768_encapsulate, mlkem768_keypair};
+    use crate::safe::{
+        mldsa65_keypair, mldsa65_sign, mldsa65_verify,
+        mlkem768_decapsulate, mlkem768_encapsulate, mlkem768_keypair,
+    };
+
+    #[test]
+    fn mldsa65_keypair_protection_roundtrip() {
+        let original = mldsa65_keypair().unwrap();
+        let passphrase = b"strong-test-passphrase";
+
+        let protected = protect_mldsa65_keypair(&original, passphrase).unwrap();
+        let restored = unprotect_mldsa65_keypair(&protected, passphrase).unwrap();
+
+        let message = b"QuantumVault ML-DSA-65 key restoration test";
+        let signature = mldsa65_sign(message, &restored).unwrap();
+
+        assert_eq!(
+            mldsa65_verify(message, &signature, &original.public_key),
+            Ok(())
+        );
+        assert_eq!(
+            mldsa65_verify(message, &signature, &restored.public_key),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn mldsa65_wrong_passphrase_is_rejected() {
+        let original = mldsa65_keypair().unwrap();
+        let protected =
+            protect_mldsa65_keypair(&original, b"correct-passphrase").unwrap();
+
+        let result =
+            unprotect_mldsa65_keypair(&protected, b"wrong-passphrase");
+
+        assert!(matches!(
+            result,
+            Err(KeyManagementError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn mldsa65_modified_container_is_rejected() {
+        let original = mldsa65_keypair().unwrap();
+        let mut protected =
+            protect_mldsa65_keypair(&original, b"test-passphrase").unwrap();
+
+        let last_index = protected.len() - 1;
+        protected[last_index] ^= 1;
+
+        assert!(matches!(
+            unprotect_mldsa65_keypair(&protected, b"test-passphrase"),
+            Err(KeyManagementError::AuthenticationFailed)
+        ));
+    }
 
     #[test]
     fn private_key_protection_roundtrip() {

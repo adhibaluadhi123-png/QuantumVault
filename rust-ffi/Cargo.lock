@@ -256,6 +256,7 @@ dependencies = [
  "cc",
  "getrandom",
  "hkdf",
+ "libc",
  "sha2",
  "zeroize",
 ]

@@ -4,9 +4,15 @@ use fuser::{
     ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 
-use rust_ffi::key_management::{protect_keypair_file, unprotect_keypair_file};
+use rust_ffi::key_management::{
+    protect_keypair_file, protect_mldsa65_keypair_file, unprotect_keypair_file,
+    unprotect_mldsa65_keypair_file,
+};
 use rust_ffi::recipient_encryption::{decrypt_for_recipient, encrypt_for_recipient};
-use rust_ffi::safe::{MlKem768KeyPair, mlkem768_keypair};
+use rust_ffi::safe::{
+    MlDsa65KeyPair, MlKem768KeyPair, mldsa65_keypair, mldsa65_sign, mldsa65_verify,
+    mlkem768_keypair,
+};
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -18,12 +24,156 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
+/// Holds a passphrase in locked memory and clears it when dropped.
+struct LockedPassphrase(String);
+
+impl LockedPassphrase {
+    fn new(mut value: String) -> Result<Self, String> {
+        if value.is_empty() {
+            value.zeroize();
+            return Err("Passphrase cannot be empty.".to_string());
+        }
+
+        let result = unsafe { libc::mlock(value.as_ptr() as *const libc::c_void, value.len()) };
+
+        if result != 0 {
+            value.zeroize();
+            return Err("Unable to lock passphrase memory.".to_string());
+        }
+
+        Ok(Self(value))
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for LockedPassphrase {
+    fn drop(&mut self) {
+        let pointer = self.0.as_ptr() as *const libc::c_void;
+        let length = self.0.len();
+
+        self.0.zeroize();
+
+        unsafe {
+            libc::munlock(pointer, length);
+        }
+    }
+}
+
 const TTL: Duration = Duration::from_secs(1);
 const ROOT_INODE: INodeNo = INodeNo::ROOT;
+
+const SIGNED_FILE_MAGIC: &[u8; 8] = b"QVSIG001";
+const SIGNATURE_DOMAIN: &[u8] = b"QuantumVault ML-DSA-65 file signature v1\0";
+
+fn signature_message(name: &str, content: &[u8]) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let mut message =
+        Vec::with_capacity(SIGNATURE_DOMAIN.len() + 8 + name_bytes.len() + content.len());
+
+    message.extend_from_slice(SIGNATURE_DOMAIN);
+    message.extend_from_slice(&(name_bytes.len() as u64).to_be_bytes());
+    message.extend_from_slice(name_bytes);
+    message.extend_from_slice(content);
+
+    message
+}
+
+fn encode_signed_file(name: &str, content: &[u8], signature: &[u8]) -> io::Result<Vec<u8>> {
+    let name_bytes = name.as_bytes();
+
+    let name_len = u32::try_from(name_bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Filename too long"))?;
+
+    let content_len = u64::try_from(content.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "File too large"))?;
+
+    let signature_len = u32::try_from(signature.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Signature too large"))?;
+
+    let mut output =
+        Vec::with_capacity(8 + 4 + name_bytes.len() + 8 + content.len() + 4 + signature.len());
+
+    output.extend_from_slice(SIGNED_FILE_MAGIC);
+    output.extend_from_slice(&name_len.to_be_bytes());
+    output.extend_from_slice(name_bytes);
+    output.extend_from_slice(&content_len.to_be_bytes());
+    output.extend_from_slice(content);
+    output.extend_from_slice(&signature_len.to_be_bytes());
+    output.extend_from_slice(signature);
+
+    Ok(output)
+}
+
+fn decode_signed_file(expected_name: &str, data: &[u8]) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    if !data.starts_with(SIGNED_FILE_MAGIC) {
+        return Ok(None);
+    }
+
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid signed-file envelope");
+
+    let mut cursor = 8usize;
+
+    let read_u32 = |data: &[u8], cursor: &mut usize| -> io::Result<usize> {
+        let end = cursor.checked_add(4).ok_or_else(invalid)?;
+        let bytes: [u8; 4] = data
+            .get(*cursor..end)
+            .ok_or_else(invalid)?
+            .try_into()
+            .map_err(|_| invalid())?;
+        *cursor = end;
+        Ok(u32::from_be_bytes(bytes) as usize)
+    };
+
+    let read_u64 = |data: &[u8], cursor: &mut usize| -> io::Result<usize> {
+        let end = cursor.checked_add(8).ok_or_else(invalid)?;
+        let bytes: [u8; 8] = data
+            .get(*cursor..end)
+            .ok_or_else(invalid)?
+            .try_into()
+            .map_err(|_| invalid())?;
+        *cursor = end;
+        usize::try_from(u64::from_be_bytes(bytes)).map_err(|_| invalid())
+    };
+
+    let name_len = read_u32(data, &mut cursor)?;
+    let name_end = cursor.checked_add(name_len).ok_or_else(invalid)?;
+    let stored_name = data.get(cursor..name_end).ok_or_else(invalid)?;
+    cursor = name_end;
+
+    if stored_name != expected_name.as_bytes() {
+        return Err(invalid());
+    }
+
+    let content_len = read_u64(data, &mut cursor)?;
+    let content_end = cursor.checked_add(content_len).ok_or_else(invalid)?;
+    let content = data.get(cursor..content_end).ok_or_else(invalid)?.to_vec();
+    cursor = content_end;
+
+    let signature_len = read_u32(data, &mut cursor)?;
+    let signature_end = cursor.checked_add(signature_len).ok_or_else(invalid)?;
+    let signature = data
+        .get(cursor..signature_end)
+        .ok_or_else(invalid)?
+        .to_vec();
+
+    if signature_end != data.len() {
+        return Err(invalid());
+    }
+
+    Ok(Some((content, signature)))
+}
 
 struct FileEntry {
     inode: INodeNo,
     content: Vec<u8>,
+    signature: Option<Vec<u8>>,
     permissions: u16,
     atime: SystemTime,
     mtime: SystemTime,
@@ -38,11 +188,16 @@ struct FileSystemState {
 struct QuantumVaultFS {
     state: Mutex<FileSystemState>,
     keypair: MlKem768KeyPair,
+    signing_keypair: MlDsa65KeyPair,
     storage_dir: PathBuf,
 }
 
 impl QuantumVaultFS {
-    fn new(keypair: MlKem768KeyPair, storage_dir: PathBuf) -> io::Result<Self> {
+    fn new(
+        keypair: MlKem768KeyPair,
+        signing_keypair: MlDsa65KeyPair,
+        storage_dir: PathBuf,
+    ) -> io::Result<Self> {
         let mut files = HashMap::new();
         let mut next_inode = 2u64;
 
@@ -79,12 +234,38 @@ impl QuantumVaultFS {
 
             let encrypted_content = fs::read(&path)?;
 
-            let content = decrypt_for_recipient(&encrypted_content, &keypair).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Unable to decrypt stored file {:?}: {:?}", name, error),
-                )
-            })?;
+            let decrypted =
+                decrypt_for_recipient(&encrypted_content, &keypair).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Unable to decrypt stored file {:?}: {:?}", name, error),
+                    )
+                })?;
+
+            let (content, signature) = match decode_signed_file(&name, &decrypted)? {
+                Some((content, signature)) => {
+                    let message = signature_message(&name, &content);
+
+                    mldsa65_verify(&message, &signature, &signing_keypair.public_key).map_err(
+                        |error| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "ML-DSA signature verification failed for {:?}: {:?}",
+                                    name, error
+                                ),
+                            )
+                        },
+                    )?;
+
+                    println!("Verified signed file: {}", name);
+                    (content, Some(signature))
+                }
+                None => {
+                    println!("Legacy unsigned file (not verified): {}", name);
+                    (decrypted, None)
+                }
+            };
 
             let now = SystemTime::now();
             let inode = INodeNo(next_inode);
@@ -95,6 +276,7 @@ impl QuantumVaultFS {
                 FileEntry {
                     inode,
                     content,
+                    signature,
                     permissions: 0o600,
                     atime: now,
                     mtime: now,
@@ -108,13 +290,27 @@ impl QuantumVaultFS {
         Ok(Self {
             state: Mutex::new(FileSystemState { files, next_inode }),
             keypair,
+            signing_keypair,
             storage_dir,
         })
     }
 
-    fn persist_file(&self, name: &str, content: &[u8]) -> io::Result<()> {
+    fn persist_file(&self, name: &str, content: &[u8]) -> io::Result<Vec<u8>> {
+        // Sign the filename and file contents together.
+        let message = signature_message(name, content);
+
+        let signature = mldsa65_sign(&message, &self.signing_keypair).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("ML-DSA signing failed: {:?}", error),
+            )
+        })?;
+
+        // Create the signed envelope before encrypting it.
+        let envelope = encode_signed_file(name, content, &signature)?;
+
         let encrypted =
-            encrypt_for_recipient(content, &self.keypair.public_key).map_err(|error| {
+            encrypt_for_recipient(&envelope, &self.keypair.public_key).map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::Other,
                     format!("Encryption failed: {:?}", error),
@@ -159,7 +355,8 @@ impl QuantumVaultFS {
             let _ = fs::remove_file(&temp_path);
         }
 
-        write_result
+        write_result?;
+        Ok(signature)
     }
 }
 
@@ -339,11 +536,15 @@ impl Filesystem for QuantumVaultFS {
             return;
         }
 
-        // Store an encrypted empty file before making it visible.
-        if self.persist_file(name, &[]).is_err() {
-            reply.error(Errno::EIO);
-            return;
-        }
+        // Sign and encrypt the empty file before making it visible.
+        let signature = match self.persist_file(name, &[]) {
+            Ok(signature) => signature,
+            Err(error) => {
+                eprintln!("Unable to persist new signed file {:?}: {}", name, error);
+                reply.error(Errno::EIO);
+                return;
+            }
+        };
 
         let inode = INodeNo(state.next_inode);
         state.next_inode += 1;
@@ -354,6 +555,7 @@ impl Filesystem for QuantumVaultFS {
         let file = FileEntry {
             inode,
             content: Vec::new(),
+            signature: Some(signature),
             permissions,
             atime: now,
             mtime: now,
@@ -395,11 +597,34 @@ impl Filesystem for QuantumVaultFS {
     ) {
         let mut state = self.state.lock().unwrap();
 
-        let Some(file) = state.files.values_mut().find(|f| f.inode == ino) else {
+        // Find the filename before taking a mutable reference to the file.
+        let Some(name) = state
+            .files
+            .iter()
+            .find(|(_, file)| file.inode == ino)
+            .map(|(name, _)| name.clone())
+        else {
             reply.error(Errno::ENOENT);
             return;
         };
 
+        let Some(file) = state.files.get_mut(&name) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+
+        // Verify signed files before returning any plaintext.
+        if let Some(signature) = file.signature.as_ref() {
+            let message = signature_message(&name, &file.content);
+
+            if mldsa65_verify(&message, signature, &self.signing_keypair.public_key).is_err() {
+                eprintln!("ML-DSA signature verification failed for {:?}", name);
+                reply.error(Errno::EIO);
+                return;
+            }
+        }
+
+        // Legacy unsigned files remain readable but are not signature-verified.
         file.atime = SystemTime::now();
 
         let Ok(start) = usize::try_from(offset) else {
@@ -453,7 +678,9 @@ impl Filesystem for QuantumVaultFS {
             return;
         };
 
+        // Preserve both content and signature for rollback.
         let old_content = file.content.clone();
+        let old_signature = file.signature.clone();
 
         if end > file.content.len() {
             file.content.resize(end, 0);
@@ -461,11 +688,18 @@ impl Filesystem for QuantumVaultFS {
 
         file.content[start..end].copy_from_slice(data);
 
-        // Persist encrypted data before confirming the write.
-        if self.persist_file(&name, &file.content).is_err() {
-            file.content = old_content;
-            reply.error(Errno::EIO);
-            return;
+        // Sign and persist the updated content before confirming the write.
+        match self.persist_file(&name, &file.content) {
+            Ok(new_signature) => {
+                file.signature = Some(new_signature);
+            }
+            Err(error) => {
+                eprintln!("Unable to persist signed file {:?}: {}", name, error);
+                file.content = old_content;
+                file.signature = old_signature;
+                reply.error(Errno::EIO);
+                return;
+            }
         }
 
         let now = SystemTime::now();
@@ -520,69 +754,110 @@ fn set_private_permissions(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
-fn load_or_create_keypair(key_path: &Path, storage_dir: &Path) -> Result<MlKem768KeyPair, String> {
+fn load_or_create_keypairs(
+    key_path: &Path,
+    signing_key_path: &Path,
+    storage_dir: &Path,
+) -> Result<(MlKem768KeyPair, MlDsa65KeyPair), String> {
     if key_path.exists() {
-        println!("Existing QuantumVault key found.");
-        let mut passphrase = rpassword::prompt_password("Enter QuantumVault passphrase: ")
-            .map_err(|error| error.to_string())?;
+        println!("Existing QuantumVault ML-KEM key found.");
 
-        if passphrase.is_empty() {
-            return Err("Passphrase cannot be empty.".to_string());
-        }
+        let passphrase = LockedPassphrase::new(
+            rpassword::prompt_password("Enter QuantumVault passphrase: ")
+                .map_err(|error| error.to_string())?,
+        )?;
 
-        let result = unprotect_keypair_file(key_path, passphrase.as_bytes())
-            .map_err(|error| format!("Unable to unlock keypair: {:?}", error));
+        let result = (|| {
+            let kem_keypair = unprotect_keypair_file(key_path, passphrase.as_bytes())
+                .map_err(|error| format!("Unable to unlock ML-KEM keypair: {:?}", error))?;
 
-        passphrase.zeroize();
+            let signing_keypair = if signing_key_path.exists() {
+                println!("Existing ML-DSA-65 signing key found.");
+
+                unprotect_mldsa65_keypair_file(signing_key_path, passphrase.as_bytes())
+                    .map_err(|error| format!("Unable to unlock ML-DSA-65 keypair: {:?}", error))?
+            } else {
+                println!("ML-DSA-65 signing key not found. Creating it.");
+
+                let signing_keypair = mldsa65_keypair()
+                    .map_err(|error| format!("ML-DSA key generation failed: {:?}", error))?;
+
+                protect_mldsa65_keypair_file(
+                    &signing_keypair,
+                    passphrase.as_bytes(),
+                    signing_key_path,
+                )
+                .map_err(|error| format!("Unable to protect ML-DSA-65 keypair: {:?}", error))?;
+
+                fs::set_permissions(signing_key_path, fs::Permissions::from_mode(0o600))
+                    .map_err(|error| error.to_string())?;
+
+                println!("Protected ML-DSA-65 signing key created successfully.");
+                signing_keypair
+            };
+
+            Ok((kem_keypair, signing_keypair))
+        })();
 
         return result;
     }
 
-    // Never silently generate a replacement key if encrypted data exists.
     let has_existing_data = fs::read_dir(storage_dir)
         .map_err(|error| error.to_string())?
         .filter_map(Result::ok)
         .any(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("qv"));
 
-    if has_existing_data {
-        return Err("Encrypted files exist, but the private key is missing. \
-             Refusing to generate a replacement key."
-            .to_string());
+    if has_existing_data || signing_key_path.exists() {
+        return Err(
+            "Existing encrypted data or an ML-DSA key exists, but the ML-KEM key is missing. \
+             Refusing to generate replacement keys."
+                .to_string(),
+        );
     }
 
     println!("First-time QuantumVault setup.");
-    println!("Create a strong passphrase to protect your private key.");
+    println!("Create a strong passphrase to protect both private keys.");
 
-    let mut passphrase =
-        rpassword::prompt_password("Create passphrase: ").map_err(|error| error.to_string())?;
+    let passphrase = LockedPassphrase::new(
+        rpassword::prompt_password("Create passphrase: ").map_err(|error| error.to_string())?,
+    )?;
 
     let mut confirmation =
         rpassword::prompt_password("Confirm passphrase: ").map_err(|error| error.to_string())?;
 
-    if passphrase.is_empty() || passphrase != confirmation {
-        passphrase.zeroize();
-        confirmation.zeroize();
-
-        return Err("Passphrases are empty or do not match. Please try again.".to_string());
-    }
-
-    let keypair =
-        mlkem768_keypair().map_err(|error| format!("Key generation failed: {:?}", error))?;
-
-    let save_result = protect_keypair_file(&keypair, passphrase.as_bytes(), key_path)
-        .map_err(|error| format!("Unable to protect private key: {:?}", error));
-
-    passphrase.zeroize();
+    let matches = passphrase.as_str() == confirmation;
     confirmation.zeroize();
 
-    save_result?;
+    if !matches {
+        return Err("Passphrases do not match. Please try again.".to_string());
+    }
 
-    fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))
-        .map_err(|error| error.to_string())?;
+    let result = (|| {
+        let kem_keypair = mlkem768_keypair()
+            .map_err(|error| format!("ML-KEM key generation failed: {:?}", error))?;
 
-    println!("Protected ML-KEM-768 keypair created successfully.");
+        let signing_keypair = mldsa65_keypair()
+            .map_err(|error| format!("ML-DSA key generation failed: {:?}", error))?;
 
-    Ok(keypair)
+        protect_keypair_file(&kem_keypair, passphrase.as_bytes(), key_path)
+            .map_err(|error| format!("Unable to protect ML-KEM key: {:?}", error))?;
+
+        fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+
+        protect_mldsa65_keypair_file(&signing_keypair, passphrase.as_bytes(), signing_key_path)
+            .map_err(|error| format!("Unable to protect ML-DSA key: {:?}", error))?;
+
+        fs::set_permissions(signing_key_path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+
+        println!("Protected ML-KEM-768 keypair created successfully.");
+        println!("Protected ML-DSA-65 signing key created successfully.");
+
+        Ok((kem_keypair, signing_keypair))
+    })();
+
+    result
 }
 
 fn root_attr() -> FileAttr {
@@ -650,12 +925,16 @@ fn main() {
     set_private_permissions(&storage_dir).expect("Unable to secure encrypted storage directory");
 
     let key_path = key_dir.join("mlkem768.qvkey");
+    let signing_key_path = key_dir.join("mldsa65.qvkey");
 
-    let keypair = load_or_create_keypair(&key_path, &storage_dir).unwrap_or_else(|error| {
-        panic!("QuantumVault initialization failed: {}", error);
-    });
+    let (keypair, signing_keypair) =
+        load_or_create_keypairs(&key_path, &signing_key_path, &storage_dir).unwrap_or_else(
+            |error| {
+                panic!("QuantumVault initialization failed: {}", error);
+            },
+        );
 
-    let filesystem = QuantumVaultFS::new(keypair, storage_dir)
+    let filesystem = QuantumVaultFS::new(keypair, signing_keypair, storage_dir)
         .expect("Unable to initialize encrypted filesystem");
 
     let mountpoint = "/tmp/quantumvault_mount";
@@ -674,4 +953,73 @@ fn main() {
         .push(MountOption::FSName("QuantumVault".to_string()));
 
     fuser::mount(filesystem, mountpoint, &config).expect("Failed to mount QuantumVault filesystem");
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    fn create_signed_envelope() -> (MlDsa65KeyPair, Vec<u8>) {
+        let keypair = mldsa65_keypair().expect("ML-DSA key generation failed");
+        let name = "tamper_test.txt";
+        let content = b"Original QuantumVault test content";
+
+        let message = signature_message(name, content);
+        let signature = mldsa65_sign(&message, &keypair).expect("Signing failed");
+
+        let envelope =
+            encode_signed_file(name, content, &signature).expect("Envelope encoding failed");
+
+        (keypair, envelope)
+    }
+
+    #[test]
+    fn valid_signed_file_is_verified() {
+        let (keypair, envelope) = create_signed_envelope();
+
+        let (content, signature) = decode_signed_file("tamper_test.txt", &envelope)
+            .expect("Decoding failed")
+            .expect("Signed envelope expected");
+
+        let message = signature_message("tamper_test.txt", &content);
+
+        assert!(mldsa65_verify(&message, &signature, &keypair.public_key).is_ok());
+    }
+
+    #[test]
+    fn modified_content_is_rejected() {
+        let (keypair, envelope) = create_signed_envelope();
+
+        let (mut content, signature) = decode_signed_file("tamper_test.txt", &envelope)
+            .expect("Decoding failed")
+            .expect("Signed envelope expected");
+
+        content[0] ^= 1;
+
+        let message = signature_message("tamper_test.txt", &content);
+
+        assert!(mldsa65_verify(&message, &signature, &keypair.public_key).is_err());
+    }
+
+    #[test]
+    fn modified_signature_is_rejected() {
+        let (keypair, envelope) = create_signed_envelope();
+
+        let (content, mut signature) = decode_signed_file("tamper_test.txt", &envelope)
+            .expect("Decoding failed")
+            .expect("Signed envelope expected");
+
+        signature[0] ^= 1;
+
+        let message = signature_message("tamper_test.txt", &content);
+
+        assert!(mldsa65_verify(&message, &signature, &keypair.public_key).is_err());
+    }
+
+    #[test]
+    fn renamed_signed_file_is_rejected() {
+        let (_keypair, envelope) = create_signed_envelope();
+
+        assert!(decode_signed_file("renamed_test.txt", &envelope).is_err());
+    }
 }

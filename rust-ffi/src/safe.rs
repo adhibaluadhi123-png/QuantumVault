@@ -9,7 +9,8 @@ pub enum CryptoError {
     LibraryUnavailable,
     OperationFailed,
     VerificationFailed,
-    UnknownStatus(i32),
+    MemoryLockFailed,
+        UnknownStatus(i32),
 }
 
 /// Converts C status codes into Rust errors.
@@ -25,10 +26,36 @@ fn check_status(status: i32) -> Result<(), CryptoError> {
     }
 }
 
-/// Holds sensitive bytes and clears them when dropped.
+/// Holds sensitive bytes in locked memory and clears them when dropped.
 pub struct SecretBytes(Vec<u8>);
 
 impl SecretBytes {
+    /// Allocates a secret buffer and locks its pages in RAM.
+    fn new(mut bytes: Vec<u8>) -> Result<Self, CryptoError> {
+        if bytes.is_empty() {
+            return Err(CryptoError::InvalidLength);
+        }
+
+        let result = unsafe {
+            libc::mlock(
+                bytes.as_ptr() as *const libc::c_void,
+                bytes.len(),
+            )
+        };
+
+        if result != 0 {
+            unsafe {
+                ffi::crypto_secure_cleanse(
+                    bytes.as_mut_ptr(),
+                    bytes.len(),
+                );
+            }
+            return Err(CryptoError::MemoryLockFailed);
+        }
+
+        Ok(Self(bytes))
+    }
+
     /// Provides read-only access to the secret bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
@@ -40,6 +67,11 @@ impl Drop for SecretBytes {
         unsafe {
             ffi::crypto_secure_cleanse(
                 self.0.as_mut_ptr(),
+                self.0.len(),
+            );
+
+            libc::munlock(
+                self.0.as_ptr() as *const libc::c_void,
                 self.0.len(),
             );
         }
@@ -65,7 +97,7 @@ impl MlKem768KeyPair {
         public_key: Vec<u8>,
         secret_key: Vec<u8>,
     ) -> Result<Self, CryptoError> {
-        let secret_key = SecretBytes(secret_key);
+        let secret_key = SecretBytes::new(secret_key)?;
 
         let (expected_public_len, expected_secret_len, _, _) =
             mlkem768_get_sizes()?;
@@ -121,7 +153,7 @@ pub fn mlkem768_keypair() -> Result<MlKem768KeyPair, CryptoError> {
         mlkem768_get_sizes()?;
 
     let mut public_key = vec![0u8; public_key_len];
-    let mut secret_key = SecretBytes(vec![0u8; secret_key_len]);
+    let mut secret_key = SecretBytes::new(vec![0u8; secret_key_len])?;
 
     let status = unsafe {
         ffi::crypto_mlkem768_keypair(
@@ -148,7 +180,7 @@ pub fn mlkem768_encapsulate(
         mlkem768_get_sizes()?;
 
     let mut ciphertext = vec![0u8; ciphertext_len];
-    let mut shared_secret = SecretBytes(vec![0u8; shared_secret_len]);
+    let mut shared_secret = SecretBytes::new(vec![0u8; shared_secret_len])?;
 
     let status = unsafe {
         ffi::crypto_mlkem768_encapsulate(
@@ -176,7 +208,7 @@ pub fn mlkem768_decapsulate(
 ) -> Result<SecretBytes, CryptoError> {
     let (_, _, _, shared_secret_len) = mlkem768_get_sizes()?;
 
-    let mut shared_secret = SecretBytes(vec![0u8; shared_secret_len]);
+    let mut shared_secret = SecretBytes::new(vec![0u8; shared_secret_len])?;
 
     let status = unsafe {
         ffi::crypto_mlkem768_decapsulate(
@@ -208,6 +240,34 @@ impl MlDsa65KeyPair {
     /// Provides crate-internal access to the signing secret key.
     pub(crate) fn secret_key_bytes(&self) -> &[u8] {
         self.secret_key.as_bytes()
+    }
+
+    /// Restores a signing keypair from stored key bytes.
+    pub(crate) fn from_parts(
+        public_key: Vec<u8>,
+        secret_key: Vec<u8>,
+    ) -> Result<Self, CryptoError> {
+        let secret_key = SecretBytes::new(secret_key)?;
+        let (expected_public_len, expected_secret_len, _) = mldsa65_get_sizes()?;
+
+        if public_key.len() != expected_public_len
+            || secret_key.as_bytes().len() != expected_secret_len
+        {
+            return Err(CryptoError::InvalidLength);
+        }
+
+        let keypair = Self {
+            public_key,
+            secret_key,
+        };
+
+        // Confirm that the stored public and secret keys belong together.
+        let challenge = b"QuantumVault ML-DSA-65 keypair consistency check";
+        let signature = mldsa65_sign(challenge, &keypair)?;
+
+        mldsa65_verify(challenge, &signature, &keypair.public_key)?;
+
+        Ok(keypair)
     }
 }
 
@@ -241,7 +301,7 @@ pub fn mldsa65_keypair() -> Result<MlDsa65KeyPair, CryptoError> {
         mldsa65_get_sizes()?;
 
     let mut public_key = vec![0u8; public_key_len];
-    let mut secret_key = SecretBytes(vec![0u8; secret_key_len]);
+    let mut secret_key = SecretBytes::new(vec![0u8; secret_key_len])?;
 
     let status = unsafe {
         ffi::crypto_mldsa65_keypair(
@@ -347,6 +407,21 @@ pub fn xor_buffer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_secret_bytes_locks_non_empty_buffer() {
+        let secret = SecretBytes::new(vec![42u8; 32])
+            .expect("mlock should succeed for a small secret buffer");
+
+        assert_eq!(secret.as_bytes(), &[42u8; 32]);
+    }
+
+    #[test]
+    fn test_secret_bytes_rejects_empty_buffer() {
+        let result = SecretBytes::new(Vec::new());
+
+        assert!(matches!(result, Err(CryptoError::InvalidLength)));
+    }
 
     #[test]
     fn test_c_function_through_rust() {
@@ -505,6 +580,34 @@ mod tests {
 
         assert_eq!(keypair.public_key.len(), 1952);
         assert_eq!(keypair.secret_key_bytes().len(), 4032);
+    }
+
+    #[test]
+    fn test_mldsa65_keypair_restore_and_sign() {
+        let original = mldsa65_keypair().unwrap();
+
+        let restored = MlDsa65KeyPair::from_parts(
+            original.public_key.clone(),
+            original.secret_key_bytes().to_vec(),
+        ).unwrap();
+
+        let message = b"QuantumVault restored signing key test";
+        let signature = mldsa65_sign(message, &restored).unwrap();
+
+        assert_eq!(
+            mldsa65_verify(message, &signature, &restored.public_key),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_mldsa65_keypair_restore_rejects_invalid_lengths() {
+        let result = MlDsa65KeyPair::from_parts(
+            vec![0u8; 10],
+            vec![0u8; 20],
+        );
+
+        assert!(matches!(result, Err(CryptoError::InvalidLength)));
     }
 
     #[test]
