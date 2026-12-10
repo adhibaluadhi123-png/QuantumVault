@@ -1,3 +1,4 @@
+
 #ifndef CRYPTO_H
 #define CRYPTO_H
 
@@ -13,12 +14,17 @@ int32_t crypto_xor_buffer(
     uint8_t key
 );
 
-/* ML-KEM-768 status codes */
+/* Common cryptographic status codes */
 #define CRYPTO_SUCCESS 0
 #define CRYPTO_ERROR_NULL_POINTER -1
 #define CRYPTO_ERROR_INVALID_LENGTH -2
 #define CRYPTO_ERROR_UNAVAILABLE -3
 #define CRYPTO_ERROR_OPERATION_FAILED -4
+#define CRYPTO_ERROR_VERIFICATION_FAILED -5
+
+/* ================================
+   ML-KEM-768 KEY ESTABLISHMENT
+   ================================ */
 
 /* Retrieve ML-KEM-768 buffer sizes */
 int32_t crypto_mlkem768_get_sizes(
@@ -36,7 +42,7 @@ int32_t crypto_mlkem768_keypair(
     size_t secret_key_len
 );
 
-/* Encapsulate using the public key */
+/* Encapsulation */
 int32_t crypto_mlkem768_encapsulate(
     uint8_t *ciphertext,
     size_t ciphertext_len,
@@ -46,7 +52,7 @@ int32_t crypto_mlkem768_encapsulate(
     size_t public_key_len
 );
 
-/* Decapsulate using the secret key */
+/* Decapsulation */
 int32_t crypto_mlkem768_decapsulate(
     uint8_t *shared_secret,
     size_t shared_secret_len,
@@ -56,7 +62,53 @@ int32_t crypto_mlkem768_decapsulate(
     size_t secret_key_len
 );
 
-/* Clear sensitive memory */
-void crypto_secure_cleanse(uint8_t *data, size_t len);
+/* ================================
+   ML-DSA-65 DIGITAL SIGNATURES
+   ================================ */
+
+/* Retrieve ML-DSA-65 buffer sizes */
+int32_t crypto_mldsa65_get_sizes(
+    size_t *public_key_len,
+    size_t *secret_key_len,
+    size_t *signature_len
+);
+
+/* Generate ML-DSA-65 signing keypair */
+int32_t crypto_mldsa65_keypair(
+    uint8_t *public_key,
+    size_t public_key_len,
+    uint8_t *secret_key,
+    size_t secret_key_len
+);
+
+/* Sign a message */
+int32_t crypto_mldsa65_sign(
+    uint8_t *signature,
+    size_t signature_capacity,
+    size_t *signature_len,
+    const uint8_t *message,
+    size_t message_len,
+    const uint8_t *secret_key,
+    size_t secret_key_len
+);
+
+/* Verify a digital signature */
+int32_t crypto_mldsa65_verify(
+    const uint8_t *message,
+    size_t message_len,
+    const uint8_t *signature,
+    size_t signature_len,
+    const uint8_t *public_key,
+    size_t public_key_len
+);
+
+/* ================================
+   SECURE MEMORY CLEANUP
+   ================================ */
+
+void crypto_secure_cleanse(
+    uint8_t *data,
+    size_t len
+);
 
 #endif

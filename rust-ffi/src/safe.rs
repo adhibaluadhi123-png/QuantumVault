@@ -1,3 +1,4 @@
+
 use crate::ffi;
 
 /// Errors returned by the C crypto engine.
@@ -7,6 +8,7 @@ pub enum CryptoError {
     InvalidLength,
     LibraryUnavailable,
     OperationFailed,
+    VerificationFailed,
     UnknownStatus(i32),
 }
 
@@ -18,6 +20,7 @@ fn check_status(status: i32) -> Result<(), CryptoError> {
         -2 => Err(CryptoError::InvalidLength),
         -3 => Err(CryptoError::LibraryUnavailable),
         -4 => Err(CryptoError::OperationFailed),
+        -5 => Err(CryptoError::VerificationFailed),
         other => Err(CryptoError::UnknownStatus(other)),
     }
 }
@@ -35,10 +38,17 @@ impl SecretBytes {
 impl Drop for SecretBytes {
     fn drop(&mut self) {
         unsafe {
-            ffi::crypto_secure_cleanse(self.0.as_mut_ptr(), self.0.len());
+            ffi::crypto_secure_cleanse(
+                self.0.as_mut_ptr(),
+                self.0.len(),
+            );
         }
     }
 }
+
+/* =================================
+   ML-KEM-768 SAFE WRAPPERS
+   ================================= */
 
 /// An ML-KEM-768 public and secret keypair.
 pub struct MlKem768KeyPair {
@@ -47,24 +57,18 @@ pub struct MlKem768KeyPair {
 }
 
 impl MlKem768KeyPair {
-    /// Provides crate-internal read-only access to the secret key.
-    ///
-    /// This is used by the protected key-storage module.
     pub(crate) fn secret_key_bytes(&self) -> &[u8] {
         self.secret_key.as_bytes()
     }
 
-    /// Restores a keypair from its public and secret key components.
-    ///
-    /// The secret key is immediately wrapped in SecretBytes so it is
-    /// cleansed when dropped, including when validation fails.
     pub(crate) fn from_parts(
         public_key: Vec<u8>,
         secret_key: Vec<u8>,
     ) -> Result<Self, CryptoError> {
         let secret_key = SecretBytes(secret_key);
 
-        let (expected_public_len, expected_secret_len, _, _) = mlkem768_get_sizes()?;
+        let (expected_public_len, expected_secret_len, _, _) =
+            mlkem768_get_sizes()?;
 
         if public_key.len() != expected_public_len
             || secret_key.as_bytes().len() != expected_secret_len
@@ -85,7 +89,7 @@ pub struct MlKem768Encapsulation {
     pub shared_secret: SecretBytes,
 }
 
-/// Returns the ML-KEM-768 buffer sizes.
+/// Returns ML-KEM-768 buffer sizes.
 pub fn mlkem768_get_sizes() -> Result<(usize, usize, usize, usize), CryptoError> {
     let mut public_key_len = 0;
     let mut secret_key_len = 0;
@@ -113,7 +117,8 @@ pub fn mlkem768_get_sizes() -> Result<(usize, usize, usize, usize), CryptoError>
 
 /// Generates an ML-KEM-768 keypair.
 pub fn mlkem768_keypair() -> Result<MlKem768KeyPair, CryptoError> {
-    let (public_key_len, secret_key_len, _, _) = mlkem768_get_sizes()?;
+    let (public_key_len, secret_key_len, _, _) =
+        mlkem768_get_sizes()?;
 
     let mut public_key = vec![0u8; public_key_len];
     let mut secret_key = SecretBytes(vec![0u8; secret_key_len]);
@@ -136,8 +141,11 @@ pub fn mlkem768_keypair() -> Result<MlKem768KeyPair, CryptoError> {
 }
 
 /// Creates a ciphertext and shared secret using a public key.
-pub fn mlkem768_encapsulate(public_key: &[u8]) -> Result<MlKem768Encapsulation, CryptoError> {
-    let (_, _, ciphertext_len, shared_secret_len) = mlkem768_get_sizes()?;
+pub fn mlkem768_encapsulate(
+    public_key: &[u8],
+) -> Result<MlKem768Encapsulation, CryptoError> {
+    let (_, _, ciphertext_len, shared_secret_len) =
+        mlkem768_get_sizes()?;
 
     let mut ciphertext = vec![0u8; ciphertext_len];
     let mut shared_secret = SecretBytes(vec![0u8; shared_secret_len]);
@@ -186,17 +194,155 @@ pub fn mlkem768_decapsulate(
     Ok(shared_secret)
 }
 
-/// Safely calls the C crypto_add function.
-pub fn safe_add(a: i32, b: i32) -> i32 {
-    unsafe { ffi::crypto_add(a, b) }
+/* =================================
+   ML-DSA-65 SAFE WRAPPERS
+   ================================= */
+
+/// An ML-DSA-65 signing keypair.
+pub struct MlDsa65KeyPair {
+    pub public_key: Vec<u8>,
+    secret_key: SecretBytes,
 }
 
-/// Applies XOR to a mutable byte buffer using C.
-pub fn xor_buffer(data: &mut [u8], key: u8) -> Result<(), CryptoError> {
-    let status = unsafe { ffi::crypto_xor_buffer(data.as_mut_ptr(), data.len(), key) };
+impl MlDsa65KeyPair {
+    /// Provides crate-internal access to the signing secret key.
+    pub(crate) fn secret_key_bytes(&self) -> &[u8] {
+        self.secret_key.as_bytes()
+    }
+}
+
+/// Returns ML-DSA-65 buffer sizes:
+/// public key, secret key and signature.
+pub fn mldsa65_get_sizes() -> Result<(usize, usize, usize), CryptoError> {
+    let mut public_key_len = 0;
+    let mut secret_key_len = 0;
+    let mut signature_len = 0;
+
+    let status = unsafe {
+        ffi::crypto_mldsa65_get_sizes(
+            &mut public_key_len,
+            &mut secret_key_len,
+            &mut signature_len,
+        )
+    };
+
+    check_status(status)?;
+
+    Ok((
+        public_key_len,
+        secret_key_len,
+        signature_len,
+    ))
+}
+
+/// Generates an ML-DSA-65 signing keypair.
+pub fn mldsa65_keypair() -> Result<MlDsa65KeyPair, CryptoError> {
+    let (public_key_len, secret_key_len, _) =
+        mldsa65_get_sizes()?;
+
+    let mut public_key = vec![0u8; public_key_len];
+    let mut secret_key = SecretBytes(vec![0u8; secret_key_len]);
+
+    let status = unsafe {
+        ffi::crypto_mldsa65_keypair(
+            public_key.as_mut_ptr(),
+            public_key.len(),
+            secret_key.0.as_mut_ptr(),
+            secret_key.0.len(),
+        )
+    };
+
+    check_status(status)?;
+
+    Ok(MlDsa65KeyPair {
+        public_key,
+        secret_key,
+    })
+}
+
+/// Signs a message using an ML-DSA-65 secret key.
+pub fn mldsa65_sign(
+    message: &[u8],
+    keypair: &MlDsa65KeyPair,
+) -> Result<Vec<u8>, CryptoError> {
+    let (_, _, signature_capacity) = mldsa65_get_sizes()?;
+
+    let mut signature = vec![0u8; signature_capacity];
+    let mut signature_len = 0usize;
+
+    let status = unsafe {
+        ffi::crypto_mldsa65_sign(
+            signature.as_mut_ptr(),
+            signature.len(),
+            &mut signature_len,
+            message.as_ptr(),
+            message.len(),
+            keypair.secret_key.0.as_ptr(),
+            keypair.secret_key.0.len(),
+        )
+    };
+
+    check_status(status)?;
+
+    if signature_len > signature.len() {
+        return Err(CryptoError::InvalidLength);
+    }
+
+    signature.truncate(signature_len);
+
+    Ok(signature)
+}
+
+/// Verifies an ML-DSA-65 signature against a public key.
+pub fn mldsa65_verify(
+    message: &[u8],
+    signature: &[u8],
+    public_key: &[u8],
+) -> Result<(), CryptoError> {
+    let status = unsafe {
+        ffi::crypto_mldsa65_verify(
+            message.as_ptr(),
+            message.len(),
+            signature.as_ptr(),
+            signature.len(),
+            public_key.as_ptr(),
+            public_key.len(),
+        )
+    };
 
     check_status(status)
 }
+
+/* =================================
+   EXISTING PRACTICE FUNCTIONS
+   ================================= */
+
+/// Safely calls the C crypto_add function.
+pub fn safe_add(a: i32, b: i32) -> i32 {
+    unsafe {
+        ffi::crypto_add(a, b)
+    }
+}
+
+/// Applies XOR to a mutable byte buffer using C.
+pub fn xor_buffer(
+    data: &mut [u8],
+    key: u8,
+) -> Result<(), CryptoError> {
+    let status = unsafe {
+        ffi::crypto_xor_buffer(
+            data.as_mut_ptr(),
+            data.len(),
+            key,
+        )
+    };
+
+    check_status(status)
+}
+
+/* =================================
+   TESTS
+   ================================= */
 
 #[cfg(test)]
 mod tests {
@@ -231,14 +377,34 @@ mod tests {
 
     #[test]
     fn test_null_pointer_error_mapping() {
-        let status = unsafe { ffi::crypto_xor_buffer(std::ptr::null_mut(), 1, 0xFF) };
+        let status = unsafe {
+            ffi::crypto_xor_buffer(
+                std::ptr::null_mut(),
+                1,
+                0xFF,
+            )
+        };
 
-        assert_eq!(check_status(status), Err(CryptoError::NullPointer));
+        assert_eq!(
+            check_status(status),
+            Err(CryptoError::NullPointer)
+        );
     }
 
     #[test]
     fn test_unknown_error_mapping() {
-        assert_eq!(check_status(-5), Err(CryptoError::UnknownStatus(-5)));
+        assert_eq!(
+            check_status(-99),
+            Err(CryptoError::UnknownStatus(-99))
+        );
+    }
+
+    #[test]
+    fn test_verification_error_mapping() {
+        assert_eq!(
+            check_status(-5),
+            Err(CryptoError::VerificationFailed)
+        );
     }
 
     #[test]
@@ -264,12 +430,15 @@ mod tests {
 
         assert_eq!(keypair.public_key.len(), 1184);
 
-        let encapsulation = mlkem768_encapsulate(&keypair.public_key).unwrap();
+        let encapsulation =
+            mlkem768_encapsulate(&keypair.public_key).unwrap();
 
         assert_eq!(encapsulation.ciphertext.len(), 1088);
         assert_eq!(encapsulation.shared_secret.as_bytes().len(), 32);
 
-        let recovered_secret = mlkem768_decapsulate(&encapsulation.ciphertext, &keypair).unwrap();
+        let recovered_secret =
+            mlkem768_decapsulate(&encapsulation.ciphertext, &keypair)
+                .unwrap();
 
         assert_eq!(
             encapsulation.shared_secret.as_bytes(),
@@ -281,7 +450,10 @@ mod tests {
     fn test_mlkem768_rejects_invalid_public_key_length() {
         let result = mlkem768_encapsulate(&[]);
 
-        assert!(matches!(result, Err(CryptoError::InvalidLength)));
+        assert!(matches!(
+            result,
+            Err(CryptoError::InvalidLength)
+        ));
     }
 
     #[test]
@@ -294,17 +466,121 @@ mod tests {
         )
         .unwrap();
 
-        let encapsulation = mlkem768_encapsulate(&restored.public_key).unwrap();
+        let encapsulation =
+            mlkem768_encapsulate(&restored.public_key).unwrap();
 
-        let recovered = mlkem768_decapsulate(&encapsulation.ciphertext, &restored).unwrap();
+        let recovered =
+            mlkem768_decapsulate(&encapsulation.ciphertext, &restored)
+                .unwrap();
 
-        assert_eq!(encapsulation.shared_secret.as_bytes(), recovered.as_bytes());
+        assert_eq!(
+            encapsulation.shared_secret.as_bytes(),
+            recovered.as_bytes()
+        );
     }
 
     #[test]
     fn test_mlkem768_keypair_restore_rejects_invalid_lengths() {
-        let result = MlKem768KeyPair::from_parts(vec![0u8; 10], vec![0u8; 20]);
+        let result =
+            MlKem768KeyPair::from_parts(vec![0u8; 10], vec![0u8; 20]);
 
-        assert!(matches!(result, Err(CryptoError::InvalidLength)));
+        assert!(matches!(
+            result,
+            Err(CryptoError::InvalidLength)
+        ));
+    }
+
+    /* ML-DSA-65 tests */
+
+    #[test]
+    fn test_mldsa65_buffer_sizes() {
+        let sizes = mldsa65_get_sizes().unwrap();
+
+        assert_eq!(sizes, (1952, 4032, 3309));
+    }
+
+    #[test]
+    fn test_mldsa65_keypair_generation() {
+        let keypair = mldsa65_keypair().unwrap();
+
+        assert_eq!(keypair.public_key.len(), 1952);
+        assert_eq!(keypair.secret_key_bytes().len(), 4032);
+    }
+
+    #[test]
+    fn test_mldsa65_sign_and_verify() {
+        let keypair = mldsa65_keypair().unwrap();
+
+        let message = b"QuantumVault digital signature test";
+
+        let signature =
+            mldsa65_sign(message, &keypair).unwrap();
+
+        assert_eq!(signature.len(), 3309);
+
+        assert_eq!(
+            mldsa65_verify(
+                message,
+                &signature,
+                &keypair.public_key
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_mldsa65_rejects_modified_message() {
+        let keypair = mldsa65_keypair().unwrap();
+
+        let message = b"Original QuantumVault message";
+        let modified_message = b"Modified QuantumVault message";
+
+        let signature =
+            mldsa65_sign(message, &keypair).unwrap();
+
+        assert_eq!(
+            mldsa65_verify(
+                modified_message,
+                &signature,
+                &keypair.public_key
+            ),
+            Err(CryptoError::VerificationFailed)
+        );
+    }
+
+    #[test]
+    fn test_mldsa65_rejects_invalid_signature() {
+        let keypair = mldsa65_keypair().unwrap();
+
+        let message = b"QuantumVault integrity check";
+        let mut signature =
+            mldsa65_sign(message, &keypair).unwrap();
+
+        signature[0] ^= 0x01;
+
+        assert_eq!(
+            mldsa65_verify(
+                message,
+                &signature,
+                &keypair.public_key
+            ),
+            Err(CryptoError::VerificationFailed)
+        );
+    }
+
+    #[test]
+    fn test_mldsa65_rejects_invalid_public_key_length() {
+        let message = b"Test message";
+        let signature = vec![0u8; 3309];
+        let invalid_public_key = vec![0u8; 10];
+
+        assert_eq!(
+            mldsa65_verify(
+                message,
+                &signature,
+                &invalid_public_key
+            ),
+            Err(CryptoError::InvalidLength)
+        );
     }
 }
