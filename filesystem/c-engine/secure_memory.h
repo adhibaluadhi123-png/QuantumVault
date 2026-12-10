@@ -1,0 +1,20 @@
+
+#ifndef SECURE_MEMORY_H
+#define SECURE_MEMORY_H
+
+#include <stddef.h>
+
+typedef struct {
+    void *data;
+    size_t size;
+    size_t allocated_size;
+    int locked;
+} SecureBuffer;
+
+// Allocate memory and lock it in RAM
+int secure_buffer_alloc(SecureBuffer *buffer, size_t size);
+
+// Unlock and release allocated memory
+void secure_buffer_release(SecureBuffer *buffer);
+
+#endif
