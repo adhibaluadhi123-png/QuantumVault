@@ -5,9 +5,8 @@
 
 #include <sys/mman.h>
 #include <unistd.h>
-#include <errno.h>
 #include <stdint.h>
-#include <stdio.h>
+#include <string.h>
 
 int secure_buffer_alloc(SecureBuffer *buffer, size_t size)
 {
@@ -26,15 +25,12 @@ int secure_buffer_alloc(SecureBuffer *buffer, size_t size)
 
     size_t page = (size_t)page_size;
 
-    // Check for integer overflow
     if (size > SIZE_MAX - (page - 1))
         return -1;
 
-    // Round allocation size to page boundary
     size_t allocated =
         ((size + page - 1) / page) * page;
 
-    // Allocate anonymous memory
     void *memory = mmap(
         NULL,
         allocated,
@@ -47,7 +43,6 @@ int secure_buffer_alloc(SecureBuffer *buffer, size_t size)
     if (memory == MAP_FAILED)
         return -1;
 
-    // Lock memory pages in RAM
     if (mlock(memory, allocated) != 0) {
         munmap(memory, allocated);
         return -1;
@@ -61,14 +56,29 @@ int secure_buffer_alloc(SecureBuffer *buffer, size_t size)
     return 0;
 }
 
+// Securely erase the allocated memory
+void secure_buffer_wipe(SecureBuffer *buffer)
+{
+    if (buffer == NULL || buffer->data == NULL)
+        return;
+
+    explicit_bzero(buffer->data, buffer->allocated_size);
+}
+
+// Release securely allocated memory
 void secure_buffer_release(SecureBuffer *buffer)
 {
     if (buffer == NULL || buffer->data == NULL)
         return;
 
+    // First erase sensitive information
+    secure_buffer_wipe(buffer);
+
+    // Then unlock memory
     if (buffer->locked)
         munlock(buffer->data, buffer->allocated_size);
 
+    // Finally release memory
     munmap(buffer->data, buffer->allocated_size);
 
     buffer->data = NULL;

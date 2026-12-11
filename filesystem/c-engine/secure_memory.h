@@ -1,4 +1,3 @@
-
 #ifndef SECURE_MEMORY_H
 #define SECURE_MEMORY_H
 
@@ -13,6 +12,9 @@ typedef struct {
 
 // Allocate memory and lock it in RAM
 int secure_buffer_alloc(SecureBuffer *buffer, size_t size);
+
+// Securely erase sensitive data
+void secure_buffer_wipe(SecureBuffer *buffer);
 
 // Unlock and release allocated memory
 void secure_buffer_release(SecureBuffer *buffer);
