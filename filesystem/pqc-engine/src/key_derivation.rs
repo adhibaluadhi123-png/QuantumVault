@@ -23,7 +23,8 @@ pub fn derive_encryption_key(
     );
 
     // Allocate a protected 32-byte buffer.
-    let mut derived_key = SecretBytes::new(KEY_LENGTH);
+    let mut derived_key = SecretBytes::try_new(KEY_LENGTH)
+        .map_err(|_| "Secure memory allocation failed")?;
 
     // Write the derived key directly into that buffer.
     hkdf.expand(

@@ -21,4 +21,13 @@ fn main() {
     println!("cargo:rerun-if-changed=c-engine/crypto.h");
     println!("cargo:rerun-if-changed=pqc-engine/c-engine/crypto.c");
     println!("cargo:rerun-if-changed=pqc-engine/c-engine/crypto.h");
+
+    // Compile secure memory module
+    cc::Build::new()
+        .file("c-engine/secure_memory.c")
+        .include("c-engine")
+        .compile("secure_memory");
+
+    println!("cargo:rerun-if-changed=c-engine/secure_memory.c");
+    println!("cargo:rerun-if-changed=c-engine/secure_memory.h");
 }

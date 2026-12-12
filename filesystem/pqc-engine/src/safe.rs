@@ -6,6 +6,7 @@ pub enum CryptoError {
     InvalidLength,
     LibraryUnavailable,
     OperationFailed,
+    SecureMemoryAllocationFailed,
     UnknownStatus(i32),
 }
 
@@ -20,51 +21,89 @@ fn check_status(status: i32) -> Result<(), CryptoError> {
     }
 }
 
-// Stores sensitive bytes and cleanses them when dropped.
+// Stores sensitive bytes in locked memory.
+// Memory is wiped and released when the object is dropped.
 pub struct SecretBytes {
-    bytes: Vec<u8>,
+    buffer: ffi::SecureBuffer,
 }
 
 impl SecretBytes {
-    pub fn new(size: usize) -> Self {
-        Self {
-            bytes: vec![0; size],
+    // Allocate memory using the C secure memory module.
+    pub fn try_new(size: usize) -> Result<Self, CryptoError> {
+        if size == 0 {
+            return Err(CryptoError::InvalidLength);
+        }
+
+        let mut buffer = ffi::SecureBuffer {
+            data: std::ptr::null_mut(),
+            size: 0,
+            allocated_size: 0,
+            locked: 0,
+        };
+
+        let status = unsafe {
+            ffi::secure_buffer_alloc(&mut buffer, size)
+        };
+
+        if status != 0 {
+            return Err(CryptoError::SecureMemoryAllocationFailed);
+        }
+
+        Ok(Self { buffer })
+    }
+
+    // Access sensitive data as an immutable slice.
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(
+                self.buffer.data as *const u8,
+                self.buffer.size,
+            )
         }
     }
 
-    pub fn as_slice(&self) -> &[u8] {
-        &self.bytes
-    }
-    
+    // Access sensitive data as a mutable slice.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.bytes
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.buffer.data as *mut u8,
+                self.buffer.size,
+            )
+        }
     }
 
+    // Return the requested buffer size.
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.buffer.size
     }
 
+    // Check whether the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.buffer.size == 0
+    }
+
+    // Get a mutable pointer for C FFI operations.
     fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.bytes.as_mut_ptr()
+        self.buffer.data as *mut u8
     }
 }
 
+// Automatically wipe, unlock and release memory.
 impl Drop for SecretBytes {
     fn drop(&mut self) {
         unsafe {
-            ffi::crypto_secure_cleanse(
-                self.bytes.as_mut_ptr(),
-                self.bytes.len(),
-            );
+            ffi::secure_buffer_release(&mut self.buffer);
         }
     }
 }
 
+// ML-KEM-768 key pair.
 pub struct MlKem768KeyPair {
     pub public_key: Vec<u8>,
     pub secret_key: SecretBytes,
 }
 
+// ML-KEM-768 encapsulation result.
 pub struct MlKem768Encapsulation {
     pub ciphertext: Vec<u8>,
     pub shared_secret: SecretBytes,
@@ -84,6 +123,7 @@ pub fn mlkem768_get_sizes() -> Result<(usize, usize, usize, usize), CryptoError>
     };
 
     check_status(status)?;
+
     Ok((pk, sk, ct, ss))
 }
 
@@ -92,7 +132,9 @@ pub fn mlkem768_keypair() -> Result<MlKem768KeyPair, CryptoError> {
     let (pk_len, sk_len, _, _) = mlkem768_get_sizes()?;
 
     let mut public_key = vec![0; pk_len];
-    let mut secret_key = SecretBytes::new(sk_len);
+
+    // Allocate the secret key in locked memory.
+    let mut secret_key = SecretBytes::try_new(sk_len)?;
 
     let status = unsafe {
         ffi::crypto_mlkem768_keypair(
@@ -122,7 +164,9 @@ pub fn mlkem768_encapsulate(
     }
 
     let mut ciphertext = vec![0; ct_len];
-    let mut shared_secret = SecretBytes::new(ss_len);
+
+    // Allocate the shared secret in locked memory.
+    let mut shared_secret = SecretBytes::try_new(ss_len)?;
 
     let status = unsafe {
         ffi::crypto_mlkem768_encapsulate(
@@ -154,7 +198,8 @@ pub fn mlkem768_decapsulate(
         return Err(CryptoError::InvalidLength);
     }
 
-    let mut shared_secret = SecretBytes::new(ss_len);
+    // Allocate the recovered shared secret in locked memory.
+    let mut shared_secret = SecretBytes::try_new(ss_len)?;
 
     let status = unsafe {
         ffi::crypto_mlkem768_decapsulate(
@@ -172,7 +217,7 @@ pub fn mlkem768_decapsulate(
     Ok(shared_secret)
 }
 
-
+// Unit tests.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,7 +262,8 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(CryptoError::InvalidLength)));
+            Err(CryptoError::InvalidLength)
+        ));
     }
 
     #[test]
@@ -229,6 +275,44 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(CryptoError::InvalidLength)));
+            Err(CryptoError::InvalidLength)
+        ));
+    }
+
+    #[test]
+    fn test_zero_size_allocation_rejected() {
+        let result = SecretBytes::try_new(0);
+
+        assert!(matches!(
+            result,
+            Err(CryptoError::InvalidLength)
+        ));
+    }
+
+    #[test]
+    fn test_secure_memory_allocation() {
+        let buffer = SecretBytes::try_new(32).unwrap();
+
+        assert_eq!(buffer.len(), 32);
+        assert!(!buffer.is_empty());
+        assert!(!buffer.buffer.data.is_null());
+        assert_eq!(buffer.buffer.locked, 1);
+    }
+    #[test]
+    fn test_secure_memory_wiping() {
+        let mut buffer = SecretBytes::try_new(32).unwrap();
+
+        // Fill the buffer with test data.
+        buffer.as_mut_slice().fill(0xAA);
+
+        // Explicitly wipe the allocated memory.
+        unsafe {
+            ffi::secure_buffer_wipe(&mut buffer.buffer);
+        }
+
+        // Verify that the requested bytes are zero.
+        assert!(
+           buffer.as_slice().iter().all(|&byte| byte == 0)
+        );
     }
 }
