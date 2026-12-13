@@ -47,3 +47,25 @@ This project is a prototype and is not a formally certified production cryptogra
 - Rust-C FFI tests previously passed.
 
 Note: FUSE file storage and standalone C encryption are separate demonstrations. End-to-end decryption of a FUSE-stored file requires separate validation.
+
+## Week 3: ML-DSA-65 File Signature Demonstration
+
+1. Start the filesystem: `cd ~/QuantumVault/filesystem && cargo run --bin filesystem`
+2. Enter the existing QuantumVault passphrase when prompted.
+3. Confirm startup reports `Existing ML-DSA-65 signing key found.`
+4. Confirm the test file reports `Verified signed file: week3_signature_test.txt` after a restart.
+5. Verify the mount: `mountpoint /tmp/quantumvault_mount`
+6. Read the signed test file: `cat /tmp/quantumvault_mount/week3_signature_test.txt`
+7. Run signature tests: `cd ~/QuantumVault/filesystem && cargo test signature_tests -- --nocapture`
+8. Run the complete filesystem tests: `cargo test`
+9. Run Rust FFI regression tests: `cd ~/QuantumVault/rust-ffi && cargo test`
+
+Expected signature tests:
+- `valid_signed_file_is_verified`
+- `modified_content_is_rejected`
+- `modified_signature_is_rejected`
+- `renamed_signed_file_is_rejected`
+
+All four tests passed during Week 3 validation.
+
+Legacy unsigned files are intentionally supported for backward compatibility. They are readable but are not represented as signature-verified.

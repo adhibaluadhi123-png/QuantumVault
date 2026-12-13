@@ -194,3 +194,35 @@ time of verification.
 However, `filesystem/pqc-engine/` currently has no demonstrated build
 integration with the filesystem crate. It is retained as a separate
 copy pending cleanup review.
+
+## 11. Week 3: ML-DSA-65 File Integrity and Authenticity
+
+The FUSE filesystem now integrates ML-DSA-65 digital signatures with encrypted file storage.
+
+### Implementation
+- Added ML-DSA-65 C cryptographic functions and Rust FFI wrappers.
+- Added passphrase-protected ML-DSA-65 signing-key storage.
+- Added a signed-file envelope binding filename and content to the signature.
+- New files are signed during creation and updates.
+- Signed files are verified during startup loading and before reads.
+- Existing unsigned files remain readable for backward compatibility.
+
+### Live Demonstration
+- Created and read `week3_signature_test.txt` through the mounted FUSE filesystem.
+- Confirmed its encrypted backend container was present.
+- Checked that the test plaintext was absent from the backend file.
+- Unmounted and restarted the filesystem.
+- Confirmed startup output: `Verified signed file: week3_signature_test.txt`.
+
+### Tampering and Regression Tests
+- Valid signature accepted.
+- Modified content rejected.
+- Modified signature rejected.
+- Renamed signed file rejected.
+- Filesystem tests: 7 passed, 0 failed.
+- Rust FFI tests: 53 passed, 0 failed.
+- Combined result: 60 passed, 0 failed.
+
+The tampering checks were performed using isolated unit tests. Existing legacy encrypted files were preserved and not deliberately corrupted.
+
+These results demonstrate the tested prototype behavior and do not constitute formal cryptographic certification or an independent security audit.
