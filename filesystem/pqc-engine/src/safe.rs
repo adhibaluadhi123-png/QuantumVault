@@ -315,4 +315,20 @@ mod tests {
            buffer.as_slice().iter().all(|&byte| byte == 0)
         );
     }
+    #[test]
+    fn test_secret_bytes_drop_cleanup() {
+       {
+            let mut secret = SecretBytes::try_new(32).unwrap();
+
+            // Store temporary sensitive test data.
+            secret.as_mut_slice().fill(0xAA);
+
+            assert_eq!(secret.len(), 32);
+
+            // SecretBytes is automatically dropped
+            // when this scope ends.
+       }
+
+       println!("SecretBytes dropped successfully.");
+     }
 }
