@@ -12,3 +12,5 @@ pub mod encryption;
 
 #[path = "../pqc-engine/src/encrypted_file.rs"]
 pub mod encrypted_file;
+
+pub mod vault;
