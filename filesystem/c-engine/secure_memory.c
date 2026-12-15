@@ -65,6 +65,27 @@ void secure_buffer_wipe(SecureBuffer *buffer)
     explicit_bzero(buffer->data, buffer->allocated_size);
 }
 
+int secure_buffer_wipe_region(
+    SecureBuffer *buffer,
+    size_t offset,
+    size_t length
+)
+{
+    if (buffer == NULL || buffer->data == NULL)
+        return -1;
+
+    if (offset > buffer->allocated_size ||
+        length > buffer->allocated_size - offset)
+        return -1;
+
+    explicit_bzero(
+        (uint8_t *)buffer->data + offset,
+        length
+    );
+
+    return 0;
+}
+
 // Release securely allocated memory
 void secure_buffer_release(SecureBuffer *buffer)
 {

@@ -16,6 +16,13 @@ int secure_buffer_alloc(SecureBuffer *buffer, size_t size);
 // Securely erase sensitive data
 void secure_buffer_wipe(SecureBuffer *buffer);
 
+// Securely erase a specified region of allocated memory
+int secure_buffer_wipe_region(
+    SecureBuffer *buffer,
+    size_t offset,
+    size_t length
+);
+
 // Unlock and release allocated memory
 void secure_buffer_release(SecureBuffer *buffer);
 

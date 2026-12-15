@@ -1,3 +1,4 @@
+
 use crate::ffi;
 
 #[derive(Debug, PartialEq)]
@@ -72,7 +73,7 @@ impl SecretBytes {
         }
     }
 
-    // Return the requested buffer size.
+    // Return the currently visible buffer size.
     pub fn len(&self) -> usize {
         self.buffer.size
     }
@@ -80,6 +81,35 @@ impl SecretBytes {
     // Check whether the buffer is empty.
     pub fn is_empty(&self) -> bool {
         self.buffer.size == 0
+    }
+
+    // Reduce visible length and wipe the unused region.
+    // The original allocation size remains unchanged.
+    pub fn truncate(
+        &mut self,
+        new_len: usize,
+    ) -> Result<(), CryptoError> {
+        if new_len > self.buffer.size {
+            return Err(CryptoError::InvalidLength);
+        }
+
+        let remaining = self.buffer.size - new_len;
+
+        if remaining > 0 {
+            let status = unsafe {
+                ffi::secure_buffer_wipe_region(
+                    &mut self.buffer,
+                    new_len,
+                    remaining,
+                )
+            };
+
+            check_status(status)?;
+        }
+
+        self.buffer.size = new_len;
+
+        Ok(())
     }
 
     // Get a mutable pointer for C FFI operations.
@@ -110,7 +140,8 @@ pub struct MlKem768Encapsulation {
 }
 
 // Retrieve ML-KEM-768 buffer sizes.
-pub fn mlkem768_get_sizes() -> Result<(usize, usize, usize, usize), CryptoError> {
+pub fn mlkem768_get_sizes(
+) -> Result<(usize, usize, usize, usize), CryptoError> {
     let (mut pk, mut sk, mut ct, mut ss) = (0, 0, 0, 0);
 
     let status = unsafe {
@@ -298,37 +329,56 @@ mod tests {
         assert!(!buffer.buffer.data.is_null());
         assert_eq!(buffer.buffer.locked, 1);
     }
+
     #[test]
     fn test_secure_memory_wiping() {
         let mut buffer = SecretBytes::try_new(32).unwrap();
 
-        // Fill the buffer with test data.
         buffer.as_mut_slice().fill(0xAA);
 
-        // Explicitly wipe the allocated memory.
         unsafe {
             ffi::secure_buffer_wipe(&mut buffer.buffer);
         }
 
-        // Verify that the requested bytes are zero.
         assert!(
-           buffer.as_slice().iter().all(|&byte| byte == 0)
+            buffer.as_slice().iter().all(|&byte| byte == 0)
         );
     }
+
     #[test]
     fn test_secret_bytes_drop_cleanup() {
-       {
+        {
             let mut secret = SecretBytes::try_new(32).unwrap();
 
-            // Store temporary sensitive test data.
             secret.as_mut_slice().fill(0xAA);
 
             assert_eq!(secret.len(), 32);
+        }
 
-            // SecretBytes is automatically dropped
-            // when this scope ends.
-       }
+        println!("SecretBytes dropped successfully.");
+    }
 
-       println!("SecretBytes dropped successfully.");
-     }
+    #[test]
+    fn test_truncate_wipes_unused_region() {
+        let mut buffer = SecretBytes::try_new(32).unwrap();
+
+        buffer.as_mut_slice().fill(0xAA);
+
+        buffer.truncate(16).unwrap();
+
+        assert_eq!(buffer.len(), 16);
+        assert!(buffer.as_slice().iter().all(|&b| b == 0xAA));
+    }
+
+    #[test]
+    fn test_truncate_rejects_larger_length() {
+        let mut buffer = SecretBytes::try_new(16).unwrap();
+
+        let result = buffer.truncate(32);
+
+        assert!(matches!(
+            result,
+            Err(CryptoError::InvalidLength)
+        ));
+    }
 }

@@ -63,6 +63,64 @@ pub fn decrypt_data(
 }
 
 
+/// Decrypt encrypted data directly into locked secure memory.
+pub fn decrypt_data_secure(
+    key: &[u8],
+    encrypted_data: &EncryptedData,
+) -> Result<crate::safe::SecretBytes, String> {
+
+    use aes_gcm::aead::AeadInPlace;
+
+    const TAG_LENGTH: usize = 16;
+
+    if encrypted_data.ciphertext.len() < TAG_LENGTH {
+        return Err("Invalid ciphertext length".to_string());
+    }
+
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|_| "Invalid AES-256 key length".to_string())?;
+
+    let ciphertext_length =
+        encrypted_data.ciphertext.len() - TAG_LENGTH;
+
+    // Allocate secure memory for ciphertext.
+    let mut secure_buffer =
+        crate::safe::SecretBytes::try_new(
+            encrypted_data.ciphertext.len()
+        )
+        .map_err(|e| format!("Secure memory allocation failed: {e:?}"))?;
+
+    // Copy ciphertext into locked memory.
+    secure_buffer
+        .as_mut_slice()
+        .copy_from_slice(&encrypted_data.ciphertext);
+
+    let (ciphertext, tag_bytes) =
+        secure_buffer.as_mut_slice()
+            .split_at_mut(ciphertext_length);
+
+    let tag = aes_gcm::Tag::clone_from_slice(tag_bytes);
+
+    let nonce = Nonce::from_slice(&encrypted_data.nonce);
+
+    // Decrypt directly inside secure memory.
+    cipher.decrypt_in_place_detached(
+        nonce,
+        b"",
+        ciphertext,
+        &tag,
+    ).map_err(|_| {
+        "Decryption or authentication failed".to_string()
+    })?;
+
+    // Remove the authentication-tag region from the visible buffer.
+    secure_buffer
+        .truncate(ciphertext_length)
+        .map_err(|e| format!("Secure buffer adjustment failed: {e:?}"))?;
+
+    Ok(secure_buffer)
+}
+  
 #[cfg(test)]
 mod tests {
     use super::*;

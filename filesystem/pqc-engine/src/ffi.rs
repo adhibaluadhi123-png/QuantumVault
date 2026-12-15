@@ -56,8 +56,15 @@ unsafe extern "C" {
     pub fn secure_buffer_wipe(
         buffer: *mut SecureBuffer,
     );
+    
+    pub fn secure_buffer_wipe_region(
+    buffer: *mut SecureBuffer,
+    offset: usize,
+    length: usize,
+) -> c_int;
 
     pub fn secure_buffer_release(
         buffer: *mut SecureBuffer,
     );
 }
+
