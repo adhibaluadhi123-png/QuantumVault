@@ -187,13 +187,13 @@ The Rust FFI layer is located at:
 The C engine is compiled through `rust-ffi/build.rs`, and the filesystem
 crate depends on the root `rust-ffi` crate.
 
-The file `filesystem/pqc-engine/c-engine/crypto.c` was compared with
-the active C engine using `diff`. Both files were identical at the
-time of verification.
+The former `filesystem/pqc-engine/` directory was reviewed and
+found to be a stale, unintegrated copy. It contained older ML-KEM-only
+code and was not used by the active filesystem build.
 
-However, `filesystem/pqc-engine/` currently has no demonstrated build
-integration with the filesystem crate. It is retained as a separate
-copy pending cleanup review.
+The directory was moved outside the repository to
+`/tmp/quantumvault-pqc-engine-backup` for preservation. The active
+cryptographic engine remains under `rust-ffi/`.
 
 ## 11. Week 3: ML-DSA-65 File Integrity and Authenticity
 
@@ -226,3 +226,35 @@ The FUSE filesystem now integrates ML-DSA-65 digital signatures with encrypted f
 The tampering checks were performed using isolated unit tests. Existing legacy encrypted files were preserved and not deliberately corrupted.
 
 These results demonstrate the tested prototype behavior and do not constitute formal cryptographic certification or an independent security audit.
+
+
+## 12. Week 4: Secure Memory and Recipient-Ciphertext Tampering Validation
+
+### Secure Memory
+- Secret byte buffers use fallible memory locking with `mlock`.
+- Secret buffers are cleansed before memory is unlocked.
+- The C secure-cleanse routine uses `explicit_bzero`.
+- FUSE passphrases are held in a locked wrapper and zeroized on drop.
+- Private-key restoration avoids an unnecessary additional secret-key copy.
+
+### Recipient Encryption Tampering Tests
+- Modified ML-KEM ciphertext is rejected.
+- Modified AES-GCM payload is rejected with `AuthenticationFailed`.
+- Wrong-recipient decryption is rejected.
+- Invalid containers are rejected.
+- File round-trip and output-file protection tests pass.
+
+### Latest Regression Results
+- Recipient-encryption tests: 9 passed, 0 failed.
+- Rust FFI suite: 56 passed, 0 failed.
+- Filesystem suite: 7 passed, 0 failed.
+- Combined latest result: 63 passed, 0 failed.
+
+The tests use isolated test data. Production encrypted backend files and
+existing keys were not deliberately modified. Memory locking is a
+defense-in-depth measure and does not guarantee that every copy of
+sensitive data in the process is locked.
+
+Legacy unsigned files remain readable for backward compatibility,
+but they are not covered by ML-DSA signature verification. No automatic
+migration has been implemented.

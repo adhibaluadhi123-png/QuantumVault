@@ -69,3 +69,39 @@ Expected signature tests:
 All four tests passed during Week 3 validation.
 
 Legacy unsigned files are intentionally supported for backward compatibility. They are readable but are not represented as signature-verified.
+
+
+## Week 4: Secure Memory and Recipient Tampering Demonstration
+
+Run the recipient-encryption regression tests:
+
+`cd ~/QuantumVault && cargo test --manifest-path rust-ffi/Cargo.toml recipient_encryption::tests:: -- --nocapture`
+
+Expected: 9 passed, 0 failed. In particular, verify:
+- `modified_kem_ciphertext_is_rejected`
+- `modified_aes_gcm_payload_is_rejected`
+- `wrong_recipient_cannot_decrypt`
+- `recipient_encryption_roundtrip`
+
+Run the complete Rust FFI suite:
+
+`cargo test --manifest-path rust-ffi/Cargo.toml`
+
+Expected: 56 passed, 0 failed.
+
+Run the complete filesystem suite:
+
+`cargo test --manifest-path filesystem/Cargo.toml`
+
+Expected: 7 passed, 0 failed.
+
+The AES-GCM payload tampering test changes a byte in the encrypted
+payload and expects decryption to fail with `AuthenticationFailed`.
+All tampering tests use isolated test data; do not modify production
+backend files during the demonstration.
+
+Secure-memory implementation uses `mlock`, secure cleansing, and
+zeroization. These controls are defense in depth and do not guarantee
+that every sensitive memory copy is locked.
+
+Legacy unsigned files remain readable but are not signature-verified.

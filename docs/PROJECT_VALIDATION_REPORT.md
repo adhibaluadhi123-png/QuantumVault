@@ -81,3 +81,28 @@ ML-DSA-65 Signature Tests:
 - Legacy unsigned files have not been migrated; they remain readable but are not covered by ML-DSA signature verification.
 - Tampering tests are isolated unit tests; no production encrypted backend files were deliberately corrupted.
 - QuantumVault remains a prototype and has not undergone formal certification or an independent security audit.
+
+
+## 7. Week 4: Secure Memory and Tampering Regression Validation
+
+- Added a recipient-encryption test that modifies the AES-GCM payload and
+  confirms that decryption returns `AuthenticationFailed`.
+- Existing ML-KEM ciphertext tampering test also passes.
+- Recipient-encryption tests: 9 passed, 0 failed.
+- Full Rust FFI suite: 56 passed, 0 failed.
+- Full filesystem suite: 7 passed, 0 failed.
+- Combined latest regression result: 63 passed, 0 failed.
+- Secret buffers use `mlock` and secure cleansing; FUSE passphrases
+  are handled by a locked, zeroizing wrapper.
+- The unused duplicate `filesystem/pqc-engine/` directory was moved to
+  `/tmp/quantumvault-pqc-engine-backup`; the active engine remains in `rust-ffi/`.
+- Validation used isolated test data. Production encrypted backend files
+  and existing keys were not deliberately modified.
+
+Legacy unsigned files remain readable for backward compatibility but
+are not covered by ML-DSA signature verification. Automatic migration
+has not been implemented.
+
+Memory locking is defense in depth, not a guarantee that every sensitive
+memory copy is locked. QuantumVault remains a prototype and has not
+undergone formal certification or an independent security audit.

@@ -308,6 +308,22 @@ mod tests {
     }
 
     #[test]
+    fn modified_aes_gcm_payload_is_rejected() {
+        let keypair = mlkem768_keypair().unwrap();
+
+        let mut encrypted =
+            encrypt_for_recipient(b"important data", &keypair.public_key).unwrap();
+
+        let payload_start = BASE_HEADER_LEN + mlkem768_get_sizes().unwrap().2;
+        encrypted[payload_start] ^= 0x01;
+
+        assert_eq!(
+            decrypt_for_recipient(&encrypted, &keypair),
+            Err(RecipientEncryptionError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
     fn invalid_container_is_rejected() {
         let keypair = mlkem768_keypair().unwrap();
 
