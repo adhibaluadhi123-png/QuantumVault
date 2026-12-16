@@ -1,3 +1,4 @@
+mod cli;
 
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem,
@@ -424,21 +425,62 @@ fn file_attr(file: &FileEntry) -> FileAttr {
 }
 
 fn main() {
-    let mountpoint = "/tmp/quantumvault_mount";
+    use cli::VaultCommand;
 
-    println!("Starting QuantumVault Virtual Filesystem...");
-    println!("Mount point: {}", mountpoint);
+    let command = match cli::parse_arguments() {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
 
-    let mut config = Config::default();
+    match command {
+        VaultCommand::Init { vault_path } => {
+            println!("Vault initialization requested.");
+            println!("Vault path: {}", vault_path);
 
-    config.mount_options.push(
-        MountOption::FSName("QuantumVault".to_string()),
-    );
+            eprintln!("CLI initialization is not connected yet.");
+            std::process::exit(1);
+        }
 
-    fuser::mount(
-        QuantumVaultFS::new(),
-        mountpoint,
-        &config,
-    )
-    .expect("Failed to mount QuantumVault filesystem");
+        VaultCommand::Mount {
+            vault_path,
+            mount_point,
+        } => {
+            if let Err(error) =
+                cli::validate_vault_path(&vault_path)
+            {
+                eprintln!("Vault validation failed: {error}");
+                std::process::exit(1);
+            }
+
+            let mount_path =
+                std::path::Path::new(&mount_point);
+
+            if !mount_path.is_dir() {
+                eprintln!("Mount point must be an existing directory.");
+                std::process::exit(1);
+            }
+
+            println!("Starting QuantumVault filesystem...");
+            println!("Vault: {}", vault_path);
+            println!("Mount point: {}", mount_point);
+
+            let mut config = Config::default();
+
+            config.mount_options.push(
+                MountOption::FSName("QuantumVault".to_string()),
+            );
+
+            if let Err(error) = fuser::mount(
+                QuantumVaultFS::new(),
+                mount_path,
+                &config,
+            ) {
+                eprintln!("Mount failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
 }
