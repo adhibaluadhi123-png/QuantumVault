@@ -7,6 +7,11 @@ use fuser::{
     ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 
+use filesystem::vault::metadata::VaultMetadata;
+use filesystem::vault::initialization::derive_master_key;
+use filesystem::vault::key_storage::load_vault_keys;
+use filesystem::vault::initialization::initialize_vault;
+use filesystem::vault::key_storage::store_vault_keys;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::Mutex;
@@ -437,50 +442,159 @@ fn main() {
 
     match command {
         VaultCommand::Init { vault_path } => {
-            println!("Vault initialization requested.");
-            println!("Vault path: {}", vault_path);
+    let path = std::path::Path::new(&vault_path);
 
-            eprintln!("CLI initialization is not connected yet.");
+    if path.exists() {
+        eprintln!("Vault already exists.");
+        std::process::exit(1);
+    }
+
+    let password = match cli::prompt_master_password() {
+        Ok(password) if !password.is_empty() => password,
+        Ok(_) => {
+            eprintln!("Password cannot be empty.");
             std::process::exit(1);
         }
-
-        VaultCommand::Mount {
-            vault_path,
-            mount_point,
-        } => {
-            if let Err(error) =
-                cli::validate_vault_path(&vault_path)
-            {
-                eprintln!("Vault validation failed: {error}");
-                std::process::exit(1);
-            }
-
-            let mount_path =
-                std::path::Path::new(&mount_point);
-
-            if !mount_path.is_dir() {
-                eprintln!("Mount point must be an existing directory.");
-                std::process::exit(1);
-            }
-
-            println!("Starting QuantumVault filesystem...");
-            println!("Vault: {}", vault_path);
-            println!("Mount point: {}", mount_point);
-
-            let mut config = Config::default();
-
-            config.mount_options.push(
-                MountOption::FSName("QuantumVault".to_string()),
-            );
-
-            if let Err(error) = fuser::mount(
-                QuantumVaultFS::new(),
-                mount_path,
-                &config,
-            ) {
-                eprintln!("Mount failed: {error}");
-                std::process::exit(1);
-            }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
         }
+    };
+
+    let master_key = match initialize_vault(
+        path,
+        password.as_bytes(),
+    ) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("Vault initialization failed: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    drop(password);
+
+    if let Err(error) = store_vault_keys(
+        path,
+        master_key.as_slice(),
+    ) {
+        eprintln!("Vault key storage failed: {error}");
+        std::process::exit(1);
+    }
+
+    println!("QuantumVault initialized successfully!");
+    println!("Vault location: {}", vault_path);
+}
+
+        
+VaultCommand::Mount {
+    vault_path,
+    mount_point,
+} => {
+    let path = std::path::Path::new(&vault_path);
+
+    // Step 1: Validate vault.
+    if let Err(error) = cli::validate_vault_path(&vault_path) {
+        eprintln!("Vault validation failed: {error}");
+        std::process::exit(1);
+    }
+
+    // Step 2: Validate mount point.
+    let mount_path = std::path::Path::new(&mount_point);
+
+    if !mount_path.is_dir() {
+        eprintln!("Mount point must be an existing directory.");
+        std::process::exit(1);
+    }
+
+    // Step 3: Read vault metadata.
+    let metadata_bytes = match std::fs::read(path.join("metadata.bin")) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("Could not read vault metadata: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let metadata: VaultMetadata =
+        match bincode::deserialize(&metadata_bytes) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                eprintln!("Invalid vault metadata: {error}");
+                std::process::exit(1);
+            }
+        };
+
+    if metadata.version != 1 || metadata.salt.len() != 16 {
+        eprintln!("Unsupported or invalid vault metadata.");
+        std::process::exit(1);
+    }
+
+    // Step 4: Ask for master password.
+    let password = match cli::prompt_master_password() {
+        Ok(password) if !password.is_empty() => password,
+        Ok(_) => {
+            eprintln!("Password cannot be empty.");
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
+
+    // Step 5: Derive master key using Argon2id.
+    let master_key = match derive_master_key(
+        password.as_bytes(),
+        &metadata.salt,
+    ) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("Key derivation failed: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    drop(password);
+
+    // Step 6: Recover the ML-KEM-768 key pair.
+    let (public_key, private_key) = match load_vault_keys(
+        path,
+        master_key.as_slice(),
+    ) {
+        Ok(keys) => keys,
+        Err(error) => {
+            eprintln!("Vault unlocking failed: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    println!("Vault unlocked successfully!");
+    println!("Recovered public key length: {} bytes", public_key.len());
+
+    // Keep recovered keys alive while the filesystem is mounted.
+    let _recovered_keys = (public_key, private_key);
+
+    // Step 7: Start FUSE.
+    println!("Starting QuantumVault filesystem...");
+    println!("Vault: {}", vault_path);
+    println!("Mount point: {}", mount_point);
+
+    let mut config = Config::default();
+
+    config.mount_options.push(
+        MountOption::FSName("QuantumVault".to_string()),
+    );
+
+    if let Err(error) = fuser::mount(
+        QuantumVaultFS::new(),
+        mount_path,
+        &config,
+    ) {
+        eprintln!("Mount failed: {error}");
+        std::process::exit(1);
+    }
+}
+
     }
 }
