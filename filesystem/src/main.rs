@@ -448,7 +448,7 @@ fn main() {
         eprintln!("Vault already exists.");
         std::process::exit(1);
     }
-
+    
     let password = match cli::prompt_master_password() {
         Ok(password) if !password.is_empty() => password,
         Ok(_) => {
@@ -596,5 +596,16 @@ VaultCommand::Mount {
     }
 }
 
+    VaultCommand::Umount { mount_point } => {
+        match cli::unmount_filesystem(&mount_point) {
+            Ok(()) => {
+                println!("QuantumVault unmounted successfully!");
+            }
+            Err(e) => {
+                eprintln!("Unmount failed: {}", e);
+                std::process::exit(1);
+            }
+        }
     }
+}
 }

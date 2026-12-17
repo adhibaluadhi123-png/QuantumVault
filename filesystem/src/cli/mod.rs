@@ -8,6 +8,9 @@ pub enum VaultCommand {
         vault_path: String,
         mount_point: String,
     },
+    Umount {
+        mount_point: String,
+    },
 }
 
 pub fn parse_arguments() -> Result<VaultCommand, String> {
@@ -27,10 +30,17 @@ pub fn parse_arguments() -> Result<VaultCommand, String> {
             })
         }
 
+        Some("umount") if args.len() == 3 => {
+            Ok(VaultCommand::Umount {
+                mount_point: args[2].clone(),
+            })
+        }
+
         _ => Err(
             "Usage:\n\
              quantumvault init <vault_path>\n\
-             quantumvault mount <vault_path> <mount_point>"
+             quantumvault mount <vault_path> <mount_point>\n\
+             quantumvault umount <mount_point>"
                 .to_string()
         ),
     }
@@ -59,4 +69,31 @@ pub fn prompt_master_password() -> Result<String, String> {
         "Enter QuantumVault master password: "
     )
     .map_err(|e| format!("Password input failed: {e}"))
+}
+
+pub fn unmount_filesystem(mount_point: &str) -> Result<(), String> {
+    let path = Path::new(mount_point);
+
+    if !path.exists() {
+        return Err("Mount point does not exist".to_string());
+    }
+
+    if !path.is_dir() {
+        return Err("Mount point must be a directory".to_string());
+    }
+
+    let output = std::process::Command::new("fusermount3")
+        .arg("-u")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("Could not execute fusermount3: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Unmount failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
