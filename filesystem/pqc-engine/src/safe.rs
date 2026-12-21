@@ -27,6 +27,17 @@ fn check_status(status: i32) -> Result<(), CryptoError> {
 pub struct SecretBytes {
     buffer: ffi::SecureBuffer,
 }
+// SAFETY:
+// SecretBytes uniquely owns its secure-memory allocation.
+// Moving ownership between threads is safe because the
+// allocation remains valid until Drop releases it.
+unsafe impl Send for SecretBytes {}
+
+// SAFETY:
+// Shared access only exposes immutable bytes through as_slice().
+// Mutable access requires &mut self. The C decapsulation
+// function also reads the private key without modifying it.
+unsafe impl Sync for SecretBytes {}
 
 impl SecretBytes {
     // Allocate memory using the C secure memory module.

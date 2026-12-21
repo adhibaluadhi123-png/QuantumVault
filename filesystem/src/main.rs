@@ -1,5 +1,11 @@
 mod cli;
+use filesystem::safe::SecretBytes;
+use filesystem::vault::file_storage::{
+    store_encrypted_file,
+    load_encrypted_file,
+};
 
+use std::path::PathBuf;
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem,
     FopenFlags, Generation, INodeNo, LockOwner, MountOption,
@@ -37,33 +43,127 @@ struct FileSystemState {
 
 struct QuantumVaultFS {
     state: Mutex<FileSystemState>,
+    data_dir: PathBuf,
+    public_key: Vec<u8>,
+    private_key: SecretBytes,
 }
 
+
+
 impl QuantumVaultFS {
-    fn new() -> Self {
+    fn new(
+        vault_path: PathBuf,
+        public_key: Vec<u8>,
+        private_key: SecretBytes,
+    ) -> Result<Self, String> {
+        let data_dir = vault_path.join("data");
+
+        // Create the encrypted storage directory if necessary.
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| format!("Failed to create data directory: {e}"))?;
+
+        // Create hello.txt only if it does not already exist.
+        let hello_path = data_dir.join("hello.txt.qv");
+
+        if !hello_path.exists() {
+            store_encrypted_file(
+                &hello_path,
+                b"Hello from QuantumVault!\n",
+                &public_key,
+            )
+            .map_err(|e| format!("Failed to encrypt hello.txt: {e:?}"))?;
+        }
+
+        // Collect encrypted files from the data directory.
+        let mut entries = std::fs::read_dir(&data_dir)
+            .map_err(|e| format!("Failed to scan data directory: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read directory entry: {e}"))?;
+
+        // Sort filenames for consistent inode assignment.
+        entries.sort_by_key(|entry| entry.file_name());
+
         let mut files = HashMap::new();
+        let mut next_inode = 3u64;
+
         let now = SystemTime::now();
 
-        files.insert(
-            "hello.txt".to_string(),
-            FileEntry {
-                inode: HELLO_INODE,
-                content: b"Hello from QuantumVault!\n".to_vec(),
-                permissions: 0o444,
+        for entry in entries {
+            // Ignore directories and symbolic links.
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("Failed to inspect file: {e}"))?;
+
+            if !file_type.is_file() {
+                continue;
+            }
+
+            let path = entry.path();
+
+            // Only process .qv encrypted files.
+            if path.extension().and_then(|ext| ext.to_str()) != Some("qv") {
+                continue;
+            }
+
+            let Some(name) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+            else {
+                continue;
+            };
+
+            // Accept only safe filenames.
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains('\0')
+            {
+                continue;
+            }
+
+            // Decrypt the file using the recovered private key.
+            let decrypted = load_encrypted_file(
+                &path,
+                &private_key,
+            )
+            .map_err(|e| format!("Failed to decrypt {name}: {e:?}"))?;
+
+            let inode = if name == "hello.txt" {
+                HELLO_INODE
+            } else {
+                let inode = INodeNo(next_inode);
+                next_inode = next_inode
+                    .checked_add(1)
+                    .ok_or_else(|| "Inode number overflow".to_string())?;
+                inode
+            };
+
+            let file = FileEntry {
+                inode,
+                content: decrypted.as_slice().to_vec(),
+                permissions: if name == "hello.txt" { 0o444 } else { 0o600 },
                 atime: now,
                 mtime: now,
                 ctime: now,
-            },
-        );
+            };
 
-        Self {
+            files.insert(name.to_string(), file);
+        }
+
+        Ok(Self {
             state: Mutex::new(FileSystemState {
                 files,
-                next_inode: 3,
+                next_inode,
             }),
-        }
+            data_dir,
+            public_key,
+            private_key,
+        })
     }
 }
+
 
 impl Filesystem for QuantumVaultFS {
 
@@ -225,66 +325,94 @@ impl Filesystem for QuantumVaultFS {
         reply.attr(&TTL, &attr);
     }
 
-    // Create a new file dynamically.
-    fn create(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        mode: u32,
-        umask: u32,
-        _flags: i32,
-        reply: ReplyCreate,
-    ) {
-        if parent != ROOT_INODE {
-            reply.error(Errno::ENOENT);
-            return;
-        }
 
-        let Some(name) = name.to_str() else {
-            reply.error(Errno::EINVAL);
-            return;
-        };
-
-        if name.is_empty() || name == "." || name == ".." {
-            reply.error(Errno::EINVAL);
-            return;
-        }
-
-        let mut state = self.state.lock().unwrap();
-
-        if state.files.contains_key(name) {
-            reply.error(Errno::EEXIST);
-            return;
-        }
-
-        let inode = INodeNo(state.next_inode);
-        state.next_inode += 1;
-
-        let permissions = (mode & !umask & 0o777) as u16;
-        let now = SystemTime::now();
-
-        let file = FileEntry {
-            inode,
-            content: Vec::new(),
-            permissions,
-            atime: now,
-            mtime: now,
-            ctime: now,
-        };
-
-        let attr = file_attr(&file);
-
-        state.files.insert(name.to_string(), file);
-
-        reply.created(
-            &TTL,
-            &attr,
-            Generation(0),
-            FileHandle(0),
-            FopenFlags::empty(),
-        );
+fn create(
+    &self,
+    _req: &Request,
+    parent: INodeNo,
+    name: &OsStr,
+    mode: u32,
+    umask: u32,
+    _flags: i32,
+    reply: ReplyCreate,
+) {
+    if parent != ROOT_INODE {
+        reply.error(Errno::ENOENT);
+        return;
     }
+
+    let Some(name) = name.to_str() else {
+        reply.error(Errno::EINVAL);
+        return;
+    };
+
+    // Accept only simple filenames in the root directory.
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        reply.error(Errno::EINVAL);
+        return;
+    }
+
+    let mut state = self.state.lock().unwrap();
+
+    if state.files.contains_key(name) {
+        reply.error(Errno::EEXIST);
+        return;
+    }
+
+    // Build the encrypted storage path.
+    let storage_path = self.data_dir.join(format!("{name}.qv"));
+
+    // Do not overwrite an existing encrypted file.
+    if storage_path.exists() {
+        reply.error(Errno::EEXIST);
+        return;
+    }
+
+    // Encrypt and save an empty file before registering it in FUSE.
+    if let Err(error) = store_encrypted_file(
+        &storage_path,
+        &[],
+        &self.public_key,
+    ) {
+        eprintln!("Failed to create encrypted file: {error:?}");
+        reply.error(Errno::EIO);
+        return;
+    }
+
+    let inode = INodeNo(state.next_inode);
+    state.next_inode += 1;
+
+    let permissions = (mode & !umask & 0o777) as u16;
+    let now = SystemTime::now();
+
+    let file = FileEntry {
+        inode,
+        content: Vec::new(),
+        permissions,
+        atime: now,
+        mtime: now,
+        ctime: now,
+    };
+
+    let attr = file_attr(&file);
+
+    state.files.insert(name.to_string(), file);
+
+    reply.created(
+        &TTL,
+        &attr,
+        Generation(0),
+        FileHandle(0),
+        FopenFlags::empty(),
+    );
+}
+
 
     // Open an existing file.
     fn open(
@@ -303,7 +431,8 @@ impl Filesystem for QuantumVaultFS {
         }
     }
 
-    // Read file contents.
+    
+    // Read and decrypt file contents.
     fn read(
         &self,
         _req: &Request,
@@ -315,72 +444,125 @@ impl Filesystem for QuantumVaultFS {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let mut state = self.state.lock().unwrap();
+        // Find the filename and update its access time.
+        let name = {
+            let mut state = self.state.lock().unwrap();
 
-        let Some(file) = state.files.values_mut().find(|f| f.inode == ino) else {
-            reply.error(Errno::ENOENT);
-            return;
+            let Some((name, file)) = state
+                .files
+                .iter_mut()
+                .find(|(_, file)| file.inode == ino)
+            else {
+                reply.error(Errno::ENOENT);
+                return;
+            };
+
+            file.atime = SystemTime::now();
+            name.clone()
         };
 
-        file.atime = SystemTime::now();
+        // Locate the encrypted file.
+        let storage_path = self.data_dir.join(format!("{name}.qv"));
+
+        // Decrypt the file using the ML-KEM private key.
+        let plaintext = match load_encrypted_file(
+            &storage_path,
+            &self.private_key,
+        ) {
+            Ok(data) => data,
+            Err(error) => {
+                eprintln!("Failed to decrypt file: {error:?}");
+                reply.error(Errno::EIO);
+                return;
+            }
+        };
+
+        // Calculate the requested portion of plaintext.
+        let contents = plaintext.as_slice();
 
         let Ok(start) = usize::try_from(offset) else {
             reply.data(&[]);
             return;
         };
 
-        if start >= file.content.len() {
+        if start >= contents.len() {
             reply.data(&[]);
             return;
         }
 
-        let end = start.saturating_add(size as usize).min(file.content.len());
+        let end = start
+            .saturating_add(size as usize)
+            .min(contents.len());
 
-        reply.data(&file.content[start..end]);
+        // Return decrypted data to the application.
+        reply.data(&contents[start..end]);
     }
 
-    // Write data into a file.
-    fn write(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
-        data: &[u8],
-        _write_flags: WriteFlags,
-        _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
-        reply: ReplyWrite,
+fn write(
+    &self,
+    _req: &Request,
+    ino: INodeNo,
+    _fh: FileHandle,
+    offset: u64,
+    data: &[u8],
+    _write_flags: WriteFlags,
+    _flags: OpenFlags,
+    _lock_owner: Option<LockOwner>,
+    reply: ReplyWrite,
+) {
+    let mut state = self.state.lock().unwrap();
+
+    // Find both the filename and its file entry.
+    let Some((name, file)) = state
+        .files
+        .iter_mut()
+        .find(|(_, file)| file.inode == ino)
+    else {
+        reply.error(Errno::ENOENT);
+        return;
+    };
+
+    let Ok(start) = usize::try_from(offset) else {
+        reply.error(Errno::EFBIG);
+        return;
+    };
+
+    let Some(end) = start.checked_add(data.len()) else {
+        reply.error(Errno::EFBIG);
+        return;
+    };
+
+    // Prepare updated content without changing the original.
+    let mut updated_content = file.content.clone();
+
+    if end > updated_content.len() {
+        updated_content.resize(end, 0);
+    }
+
+    updated_content[start..end].copy_from_slice(data);
+
+    // Store the updated content in encrypted form.
+    let storage_path = self.data_dir.join(format!("{name}.qv"));
+
+    if let Err(error) = store_encrypted_file(
+        &storage_path,
+        &updated_content,
+        &self.public_key,
     ) {
-        let mut state = self.state.lock().unwrap();
-
-        let Some(file) = state.files.values_mut().find(|f| f.inode == ino) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-
-        let Ok(start) = usize::try_from(offset) else {
-            reply.error(Errno::EFBIG);
-            return;
-        };
-
-        let Some(end) = start.checked_add(data.len()) else {
-            reply.error(Errno::EFBIG);
-            return;
-        };
-
-        if end > file.content.len() {
-            file.content.resize(end, 0);
-        }
-
-        file.content[start..end].copy_from_slice(data);
-
-        let now = SystemTime::now();
-        file.mtime = now;
-        file.ctime = now;
-
-        reply.written(data.len() as u32);
+        eprintln!("Failed to save encrypted file: {error:?}");
+        reply.error(Errno::EIO);
+        return;
     }
+
+    // Update RAM only after encrypted storage succeeds.
+    file.content = updated_content;
+
+    let now = SystemTime::now();
+    file.mtime = now;
+    file.ctime = now;
+
+    reply.written(data.len() as u32);
+}
 }
 
 // Attributes for the root directory.
@@ -572,9 +754,6 @@ VaultCommand::Mount {
     println!("Vault unlocked successfully!");
     println!("Recovered public key length: {} bytes", public_key.len());
 
-    // Keep recovered keys alive while the filesystem is mounted.
-    let _recovered_keys = (public_key, private_key);
-
     // Step 7: Start FUSE.
     println!("Starting QuantumVault filesystem...");
     println!("Vault: {}", vault_path);
@@ -586,14 +765,27 @@ VaultCommand::Mount {
         MountOption::FSName("QuantumVault".to_string()),
     );
 
-    if let Err(error) = fuser::mount(
-        QuantumVaultFS::new(),
-        mount_path,
-        &config,
-    ) {
-        eprintln!("Mount failed: {error}");
+    
+let filesystem = match QuantumVaultFS::new(
+    path.to_path_buf(),
+    public_key,
+    private_key,
+) {
+    Ok(fs) => fs,
+    Err(error) => {
+        eprintln!("Vault initialization failed: {error}");
         std::process::exit(1);
     }
+};
+
+if let Err(error) = fuser::mount(
+    filesystem,
+    mount_path,
+    &config,
+) {
+    eprintln!("Mount failed: {error}");
+    std::process::exit(1);
+}
 }
 
     VaultCommand::Umount { mount_point } => {
