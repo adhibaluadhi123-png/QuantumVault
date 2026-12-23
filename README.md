@@ -38,3 +38,8 @@ QuantumVault uses authenticated encryption and post-quantum cryptographic algori
 
 ## Contributors
 QuantumVault Development Team
+
+## Week 3 Progress
+- Integrated ML-DSA-65 digital signatures for file authenticity.
+- Implemented signature verification and tampering detection.
+- Validated signed-file integrity through security tests.
