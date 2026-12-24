@@ -1,4 +1,3 @@
-
 use serde::{Deserialize, Serialize};
 
 /// Current QuantumVault metadata format version.
@@ -56,8 +55,7 @@ mod tests {
 
         let encoded = bincode::serialize(&metadata).unwrap();
 
-        let decoded: VaultMetadata =
-            bincode::deserialize(&encoded).unwrap();
+        let decoded: VaultMetadata = bincode::deserialize(&encoded).unwrap();
 
         assert_eq!(metadata, decoded);
     }

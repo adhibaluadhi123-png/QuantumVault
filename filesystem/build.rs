@@ -1,5 +1,4 @@
 fn main() {
-
     cc::Build::new()
         .file("c-engine/crypto.c")
         .include("c-engine")

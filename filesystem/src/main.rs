@@ -1,23 +1,23 @@
 mod cli;
+mod file_metadata;
+use file_metadata::{FileMetadata, load_file_metadata, serialize_file_metadata};
+
 use filesystem::safe::SecretBytes;
-use filesystem::vault::file_storage::{
-    store_encrypted_file,
-    load_encrypted_file,
-};
+use filesystem::vault::file_storage::load_encrypted_file;
 
-use std::path::PathBuf;
 use fuser::{
-    Config, Errno, FileAttr, FileHandle, FileType, Filesystem,
-    FopenFlags, Generation, INodeNo, LockOwner, MountOption,
-    OpenFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
+use std::path::PathBuf;
 
-use filesystem::vault::metadata::VaultMetadata;
+use filesystem::vault::file_transaction::FileTransaction;
 use filesystem::vault::initialization::derive_master_key;
-use filesystem::vault::key_storage::load_vault_keys;
 use filesystem::vault::initialization::initialize_vault;
+use filesystem::vault::key_storage::load_vault_keys;
 use filesystem::vault::key_storage::store_vault_keys;
+use filesystem::vault::metadata::VaultMetadata;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::Mutex;
@@ -44,11 +44,10 @@ struct FileSystemState {
 struct QuantumVaultFS {
     state: Mutex<FileSystemState>,
     data_dir: PathBuf,
+    metadata_dir: PathBuf,
     public_key: Vec<u8>,
     private_key: SecretBytes,
 }
-
-
 
 impl QuantumVaultFS {
     fn new(
@@ -57,21 +56,64 @@ impl QuantumVaultFS {
         private_key: SecretBytes,
     ) -> Result<Self, String> {
         let data_dir = vault_path.join("data");
+        let metadata_dir = vault_path.join("metadata");
 
         // Create the encrypted storage directory if necessary.
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| format!("Failed to create data directory: {e}"))?;
 
-        // Create hello.txt only if it does not already exist.
-        let hello_path = data_dir.join("hello.txt.qv");
+        // Ensure the metadata directory exists.
+        std::fs::create_dir_all(&metadata_dir)
+            .map_err(|e| format!("Failed to create metadata directory: {e}"))?;
 
-        if !hello_path.exists() {
-            store_encrypted_file(
-                &hello_path,
-                b"Hello from QuantumVault!\n",
-                &public_key,
-            )
-            .map_err(|e| format!("Failed to encrypt hello.txt: {e:?}"))?;
+        // Recover transactions by discovering journal files.
+        // This also finds transactions whose original .qv file is missing.
+        let entries = std::fs::read_dir(&data_dir)
+            .map_err(|e| format!("Failed to scan directory for recovery: {e}"))?;
+
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Failed to read recovery entry: {e}"))?;
+
+            let journal_path = entry.path();
+
+            let Some(filename) = journal_path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+
+            let Some(data_filename) = filename.strip_suffix(".journal") else {
+                continue;
+            };
+
+            let Some(name) = data_filename.strip_suffix(".qv") else {
+                continue;
+            };
+
+            let data_path = data_dir.join(data_filename);
+            let metadata_path = metadata_dir.join(format!("{name}.qvm"));
+
+            let transaction = FileTransaction::new(data_path, metadata_path);
+
+            transaction
+                .recover()
+                .map_err(|e| format!("Failed to recover transaction for {name}: {e}"))?;
+        }
+
+        // Create the demonstration file and its metadata atomically on first use.
+        let hello_path = data_dir.join("hello.txt.qv");
+        let hello_metadata_path = metadata_dir.join("hello.txt.qvm");
+
+        if !hello_path.exists() && !hello_metadata_path.exists() {
+            let metadata = FileMetadata::new(0o644);
+            let metadata_payload = serialize_file_metadata(&metadata)?;
+            FileTransaction::new(hello_path, hello_metadata_path)
+                .create(
+                    b"Hello from QuantumVault!\n",
+                    &metadata_payload,
+                    &public_key,
+                )
+                .map_err(|e| format!("Failed to create hello.txt transaction: {e}"))?;
+        } else if hello_path.exists() != hello_metadata_path.exists() {
+            return Err("hello.txt data and metadata are inconsistent".to_string());
         }
 
         // Collect encrypted files from the data directory.
@@ -85,8 +127,6 @@ impl QuantumVaultFS {
 
         let mut files = HashMap::new();
         let mut next_inode = 3u64;
-
-        let now = SystemTime::now();
 
         for entry in entries {
             // Ignore directories and symbolic links.
@@ -105,10 +145,7 @@ impl QuantumVaultFS {
                 continue;
             }
 
-            let Some(name) = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-            else {
+            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
 
@@ -124,11 +161,8 @@ impl QuantumVaultFS {
             }
 
             // Decrypt the file using the recovered private key.
-            let decrypted = load_encrypted_file(
-                &path,
-                &private_key,
-            )
-            .map_err(|e| format!("Failed to decrypt {name}: {e:?}"))?;
+            let decrypted = load_encrypted_file(&path, &private_key)
+                .map_err(|e| format!("Failed to decrypt {name}: {e:?}"))?;
 
             let inode = if name == "hello.txt" {
                 HELLO_INODE
@@ -140,41 +174,47 @@ impl QuantumVaultFS {
                 inode
             };
 
+            // Load encrypted metadata from the sidecar file.
+            let metadata_path = metadata_dir.join(format!("{name}.qvm"));
+
+            // Existing encrypted files must have corresponding metadata.
+            if !metadata_path.is_file() {
+                return Err(format!(
+                    "Missing metadata for existing encrypted file: {name}"
+                ));
+            }
+
+            // Decrypt and validate the metadata.
+            // Corrupted metadata must cause initialization to fail.
+            let metadata = load_file_metadata(&metadata_path, &private_key)
+                .map_err(|e| format!("Failed to load metadata for {name}: {e}"))?;
+
+            // Reconstruct the file entry.
             let file = FileEntry {
                 inode,
                 content: decrypted.as_slice().to_vec(),
-                permissions: if name == "hello.txt" { 0o444 } else { 0o600 },
-                atime: now,
-                mtime: now,
-                ctime: now,
+                permissions: metadata.permissions,
+                atime: metadata.atime(),
+                mtime: metadata.mtime(),
+                ctime: metadata.ctime(),
             };
 
             files.insert(name.to_string(), file);
         }
 
         Ok(Self {
-            state: Mutex::new(FileSystemState {
-                files,
-                next_inode,
-            }),
+            state: Mutex::new(FileSystemState { files, next_inode }),
             data_dir,
+            metadata_dir,
             public_key,
             private_key,
         })
     }
 }
 
-
 impl Filesystem for QuantumVaultFS {
-
     // Find an existing file.
-    fn lookup(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        reply: ReplyEntry,
-    ) {
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         if parent != ROOT_INODE {
             reply.error(Errno::ENOENT);
             return;
@@ -197,13 +237,7 @@ impl Filesystem for QuantumVaultFS {
     }
 
     // Retrieve file or directory attributes.
-    fn getattr(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: Option<FileHandle>,
-        reply: ReplyAttr,
-    ) {
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         if ino == ROOT_INODE {
             reply.attr(&TTL, &root_attr());
             return;
@@ -241,18 +275,12 @@ impl Filesystem for QuantumVaultFS {
         ];
 
         for (name, file) in &state.files {
-            entries.push((
-                file.inode,
-                FileType::RegularFile,
-                name.clone(),
-            ));
+            entries.push((file.inode, FileType::RegularFile, name.clone()));
         }
 
         entries[2..].sort_by(|a, b| a.2.cmp(&b.2));
 
-        for (index, (inode, kind, name)) in
-            entries.iter().enumerate().skip(offset as usize)
-        {
+        for (index, (inode, kind, name)) in entries.iter().enumerate().skip(offset as usize) {
             if reply.add(*inode, (index + 1) as u64, *kind, name) {
                 break;
             }
@@ -262,6 +290,7 @@ impl Filesystem for QuantumVaultFS {
     }
 
     // Change file attributes, size and timestamps.
+
     fn setattr(
         &self,
         _req: &Request,
@@ -281,147 +310,167 @@ impl Filesystem for QuantumVaultFS {
         reply: ReplyAttr,
     ) {
         let mut state = self.state.lock().unwrap();
-
-        let Some(file) = state.files.values_mut().find(|f| f.inode == ino) else {
+        let Some((name, file)) = state.files.iter_mut().find(|(_, file)| file.inode == ino) else {
             reply.error(Errno::ENOENT);
             return;
         };
 
-        // Update file permissions.
-        if let Some(new_mode) = mode {
-            file.permissions = (new_mode & 0o777) as u16;
-        }
-
-        // Resize or truncate file contents.
+        let mut updated_content = file.content.clone();
         if let Some(new_size) = size {
             let Ok(new_size) = usize::try_from(new_size) else {
                 reply.error(Errno::EFBIG);
                 return;
             };
-
-            file.content.resize(new_size, 0);
+            updated_content.resize(new_size, 0);
         }
 
-        // Update access timestamp.
-        if let Some(time) = atime {
-            file.atime = match time {
+        let mut updated_permissions = file.permissions;
+        if let Some(new_mode) = mode {
+            updated_permissions = (new_mode & 0o777) as u16;
+        }
+        let updated_atime = atime
+            .map(|time| match time {
                 TimeOrNow::Now => SystemTime::now(),
-                TimeOrNow::SpecificTime(t) => t,
-            };
-        }
-
-        // Update modification timestamp.
-        if let Some(time) = mtime {
-            file.mtime = match time {
+                TimeOrNow::SpecificTime(time) => time,
+            })
+            .unwrap_or(file.atime);
+        let updated_mtime = mtime
+            .map(|time| match time {
                 TimeOrNow::Now => SystemTime::now(),
-                TimeOrNow::SpecificTime(t) => t,
-            };
+                TimeOrNow::SpecificTime(time) => time,
+            })
+            .unwrap_or(file.mtime);
+        let updated_ctime = SystemTime::now();
+
+        let metadata_path = self.metadata_dir.join(format!("{name}.qvm"));
+        let mut metadata = match load_file_metadata(&metadata_path, &self.private_key) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                eprintln!("Failed to load file metadata: {error}");
+                reply.error(Errno::EIO);
+                return;
+            }
+        };
+        metadata.permissions = updated_permissions;
+        metadata.set_atime(updated_atime);
+        metadata.set_mtime(updated_mtime);
+        metadata.set_ctime(updated_ctime);
+        let metadata_payload = match serialize_file_metadata(&metadata) {
+            Ok(payload) => payload,
+            Err(error) => {
+                eprintln!("Failed to serialize file metadata: {error}");
+                reply.error(Errno::EIO);
+                return;
+            }
+        };
+
+        let data_path = self.data_dir.join(format!("{name}.qv"));
+        let transaction = FileTransaction::new(data_path, metadata_path);
+        if let Err(error) =
+            transaction.commit(&updated_content, &metadata_payload, &self.public_key)
+        {
+            eprintln!("setattr transaction failed: {error}");
+            reply.error(Errno::EIO);
+            return;
         }
 
-        file.ctime = SystemTime::now();
-
-        let attr = file_attr(file);
-
-        reply.attr(&TTL, &attr);
+        file.content = updated_content;
+        file.permissions = updated_permissions;
+        file.atime = updated_atime;
+        file.mtime = updated_mtime;
+        file.ctime = updated_ctime;
+        reply.attr(&TTL, &file_attr(file));
     }
 
-
-fn create(
-    &self,
-    _req: &Request,
-    parent: INodeNo,
-    name: &OsStr,
-    mode: u32,
-    umask: u32,
-    _flags: i32,
-    reply: ReplyCreate,
-) {
-    if parent != ROOT_INODE {
-        reply.error(Errno::ENOENT);
-        return;
-    }
-
-    let Some(name) = name.to_str() else {
-        reply.error(Errno::EINVAL);
-        return;
-    };
-
-    // Accept only simple filenames in the root directory.
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
-        reply.error(Errno::EINVAL);
-        return;
-    }
-
-    let mut state = self.state.lock().unwrap();
-
-    if state.files.contains_key(name) {
-        reply.error(Errno::EEXIST);
-        return;
-    }
-
-    // Build the encrypted storage path.
-    let storage_path = self.data_dir.join(format!("{name}.qv"));
-
-    // Do not overwrite an existing encrypted file.
-    if storage_path.exists() {
-        reply.error(Errno::EEXIST);
-        return;
-    }
-
-    // Encrypt and save an empty file before registering it in FUSE.
-    if let Err(error) = store_encrypted_file(
-        &storage_path,
-        &[],
-        &self.public_key,
-    ) {
-        eprintln!("Failed to create encrypted file: {error:?}");
-        reply.error(Errno::EIO);
-        return;
-    }
-
-    let inode = INodeNo(state.next_inode);
-    state.next_inode += 1;
-
-    let permissions = (mode & !umask & 0o777) as u16;
-    let now = SystemTime::now();
-
-    let file = FileEntry {
-        inode,
-        content: Vec::new(),
-        permissions,
-        atime: now,
-        mtime: now,
-        ctime: now,
-    };
-
-    let attr = file_attr(&file);
-
-    state.files.insert(name.to_string(), file);
-
-    reply.created(
-        &TTL,
-        &attr,
-        Generation(0),
-        FileHandle(0),
-        FopenFlags::empty(),
-    );
-}
-
-
-    // Open an existing file.
-    fn open(
+    fn create(
         &self,
         _req: &Request,
-        ino: INodeNo,
-        _flags: OpenFlags,
-        reply: ReplyOpen,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        _flags: i32,
+        reply: ReplyCreate,
     ) {
+        if parent != ROOT_INODE {
+            reply.error(Errno::ENOENT);
+            return;
+        }
+        let Some(name) = name.to_str() else {
+            reply.error(Errno::EINVAL);
+            return;
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+
+        let mut state = self.state.lock().unwrap();
+        if state.files.contains_key(name) {
+            reply.error(Errno::EEXIST);
+            return;
+        }
+        let Some(next_inode) = state.next_inode.checked_add(1) else {
+            reply.error(Errno::ENOSPC);
+            return;
+        };
+        let data_path = self.data_dir.join(format!("{name}.qv"));
+        let metadata_path = self.metadata_dir.join(format!("{name}.qvm"));
+        if data_path.exists() || metadata_path.exists() {
+            reply.error(Errno::EEXIST);
+            return;
+        }
+
+        let permissions = (mode & !umask & 0o777) as u16;
+        let metadata = FileMetadata::new(permissions);
+        let metadata_payload = match serialize_file_metadata(&metadata) {
+            Ok(payload) => payload,
+            Err(error) => {
+                eprintln!("Failed to serialize new file metadata: {error}");
+                reply.error(Errno::EIO);
+                return;
+            }
+        };
+        let transaction = FileTransaction::new(data_path, metadata_path);
+        if let Err(error) = transaction.create(&[], &metadata_payload, &self.public_key) {
+            eprintln!("File creation transaction failed: {error}");
+            reply.error(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                Errno::EEXIST
+            } else {
+                Errno::EIO
+            });
+            return;
+        }
+
+        let inode = INodeNo(state.next_inode);
+        state.next_inode = next_inode;
+        let file = FileEntry {
+            inode,
+            content: Vec::new(),
+            permissions,
+            atime: metadata.atime(),
+            mtime: metadata.mtime(),
+            ctime: metadata.ctime(),
+        };
+        let attr = file_attr(&file);
+        state.files.insert(name.to_string(), file);
+        reply.created(
+            &TTL,
+            &attr,
+            Generation(0),
+            FileHandle(0),
+            FopenFlags::empty(),
+        );
+    }
+
+    // Open an existing file.
+    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let state = self.state.lock().unwrap();
 
         if state.files.values().any(|file| file.inode == ino) {
@@ -431,7 +480,6 @@ fn create(
         }
     }
 
-    
     // Read and decrypt file contents.
     fn read(
         &self,
@@ -444,31 +492,17 @@ fn create(
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        // Find the filename and update its access time.
         let name = {
-            let mut state = self.state.lock().unwrap();
-
-            let Some((name, file)) = state
-                .files
-                .iter_mut()
-                .find(|(_, file)| file.inode == ino)
-            else {
+            let state = self.state.lock().unwrap();
+            let Some((name, _)) = state.files.iter().find(|(_, file)| file.inode == ino) else {
                 reply.error(Errno::ENOENT);
                 return;
             };
-
-            file.atime = SystemTime::now();
             name.clone()
         };
 
-        // Locate the encrypted file.
-        let storage_path = self.data_dir.join(format!("{name}.qv"));
-
-        // Decrypt the file using the ML-KEM private key.
-        let plaintext = match load_encrypted_file(
-            &storage_path,
-            &self.private_key,
-        ) {
+        let data_path = self.data_dir.join(format!("{name}.qv"));
+        let plaintext = match load_encrypted_file(&data_path, &self.private_key) {
             Ok(data) => data,
             Err(error) => {
                 eprintln!("Failed to decrypt file: {error:?}");
@@ -476,93 +510,133 @@ fn create(
                 return;
             }
         };
-
-        // Calculate the requested portion of plaintext.
         let contents = plaintext.as_slice();
-
         let Ok(start) = usize::try_from(offset) else {
             reply.data(&[]);
             return;
         };
-
         if start >= contents.len() {
             reply.data(&[]);
             return;
         }
+        let end = start.saturating_add(size as usize).min(contents.len());
+        let response = contents[start..end].to_vec();
 
-        let end = start
-            .saturating_add(size as usize)
-            .min(contents.len());
-
-        // Return decrypted data to the application.
-        reply.data(&contents[start..end]);
+        // atime is maintained in memory; avoid a costly PQC re-encryption on every read.
+        if let Some(file) = self.state.lock().unwrap().files.get_mut(&name) {
+            file.atime = SystemTime::now();
+        }
+        reply.data(&response);
     }
 
-fn write(
-    &self,
-    _req: &Request,
-    ino: INodeNo,
-    _fh: FileHandle,
-    offset: u64,
-    data: &[u8],
-    _write_flags: WriteFlags,
-    _flags: OpenFlags,
-    _lock_owner: Option<LockOwner>,
-    reply: ReplyWrite,
-) {
-    let mut state = self.state.lock().unwrap();
-
-    // Find both the filename and its file entry.
-    let Some((name, file)) = state
-        .files
-        .iter_mut()
-        .find(|(_, file)| file.inode == ino)
-    else {
-        reply.error(Errno::ENOENT);
-        return;
-    };
-
-    let Ok(start) = usize::try_from(offset) else {
-        reply.error(Errno::EFBIG);
-        return;
-    };
-
-    let Some(end) = start.checked_add(data.len()) else {
-        reply.error(Errno::EFBIG);
-        return;
-    };
-
-    // Prepare updated content without changing the original.
-    let mut updated_content = file.content.clone();
-
-    if end > updated_content.len() {
-        updated_content.resize(end, 0);
-    }
-
-    updated_content[start..end].copy_from_slice(data);
-
-    // Store the updated content in encrypted form.
-    let storage_path = self.data_dir.join(format!("{name}.qv"));
-
-    if let Err(error) = store_encrypted_file(
-        &storage_path,
-        &updated_content,
-        &self.public_key,
+    fn write(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
     ) {
-        eprintln!("Failed to save encrypted file: {error:?}");
-        reply.error(Errno::EIO);
-        return;
+        let mut state = self.state.lock().unwrap();
+        let Some((name, file)) = state.files.iter_mut().find(|(_, file)| file.inode == ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let Ok(start) = usize::try_from(offset) else {
+            reply.error(Errno::EFBIG);
+            return;
+        };
+        let Some(end) = start.checked_add(data.len()) else {
+            reply.error(Errno::EFBIG);
+            return;
+        };
+        let mut updated_content = file.content.clone();
+        if end > updated_content.len() {
+            updated_content.resize(end, 0);
+        }
+        updated_content[start..end].copy_from_slice(data);
+
+        let metadata_path = self.metadata_dir.join(format!("{name}.qvm"));
+        let mut metadata = match load_file_metadata(&metadata_path, &self.private_key) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                eprintln!("Failed to load file metadata: {error}");
+                reply.error(Errno::EIO);
+                return;
+            }
+        };
+        let now = SystemTime::now();
+        metadata.set_mtime(now);
+        metadata.set_ctime(now);
+        let metadata_payload = match serialize_file_metadata(&metadata) {
+            Ok(payload) => payload,
+            Err(error) => {
+                eprintln!("Failed to serialize file metadata: {error}");
+                reply.error(Errno::EIO);
+                return;
+            }
+        };
+        let data_path = self.data_dir.join(format!("{name}.qv"));
+        let transaction = FileTransaction::new(data_path, metadata_path);
+        if let Err(error) =
+            transaction.commit(&updated_content, &metadata_payload, &self.public_key)
+        {
+            eprintln!("Write transaction failed: {error}");
+            reply.error(Errno::EIO);
+            return;
+        }
+
+        file.content = updated_content;
+        file.mtime = now;
+        file.ctime = now;
+        reply.written(data.len() as u32);
     }
+    // Delete a file from the virtual filesystem.
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        if parent != ROOT_INODE {
+            reply.error(Errno::ENOENT);
+            return;
+        }
+        let Some(name) = name.to_str() else {
+            reply.error(Errno::EINVAL);
+            return;
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+        if name == "hello.txt" {
+            reply.error(Errno::EPERM);
+            return;
+        }
 
-    // Update RAM only after encrypted storage succeeds.
-    file.content = updated_content;
-
-    let now = SystemTime::now();
-    file.mtime = now;
-    file.ctime = now;
-
-    reply.written(data.len() as u32);
-}
+        let mut state = self.state.lock().unwrap();
+        if !state.files.contains_key(name) {
+            reply.error(Errno::ENOENT);
+            return;
+        }
+        let data_path = self.data_dir.join(format!("{name}.qv"));
+        let metadata_path = self.metadata_dir.join(format!("{name}.qvm"));
+        let transaction = FileTransaction::new(data_path, metadata_path);
+        if let Err(error) = transaction.delete() {
+            eprintln!("File deletion transaction failed: {error}");
+            reply.error(Errno::EIO);
+            return;
+        }
+        state.files.remove(name);
+        println!("Deleted encrypted file: {name}");
+        reply.ok();
+    }
 }
 
 // Attributes for the root directory.
@@ -612,192 +686,109 @@ fn file_attr(file: &FileEntry) -> FileAttr {
 }
 
 fn main() {
+    if let Err(error) = run() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
     use cli::VaultCommand;
 
-    let command = match cli::parse_arguments() {
-        Ok(command) => command,
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-    };
+    let command = cli::parse_arguments()?;
 
     match command {
         VaultCommand::Init { vault_path } => {
-    let path = std::path::Path::new(&vault_path);
+            let path = std::path::Path::new(&vault_path);
 
-    if path.exists() {
-        eprintln!("Vault already exists.");
-        std::process::exit(1);
-    }
-    
-    let password = match cli::prompt_master_password() {
-        Ok(password) if !password.is_empty() => password,
-        Ok(_) => {
-            eprintln!("Password cannot be empty.");
-            std::process::exit(1);
-        }
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-    };
-
-    let master_key = match initialize_vault(
-        path,
-        password.as_bytes(),
-    ) {
-        Ok(key) => key,
-        Err(error) => {
-            eprintln!("Vault initialization failed: {error}");
-            std::process::exit(1);
-        }
-    };
-
-    drop(password);
-
-    if let Err(error) = store_vault_keys(
-        path,
-        master_key.as_slice(),
-    ) {
-        eprintln!("Vault key storage failed: {error}");
-        std::process::exit(1);
-    }
-
-    println!("QuantumVault initialized successfully!");
-    println!("Vault location: {}", vault_path);
-}
-
-        
-VaultCommand::Mount {
-    vault_path,
-    mount_point,
-} => {
-    let path = std::path::Path::new(&vault_path);
-
-    // Step 1: Validate vault.
-    if let Err(error) = cli::validate_vault_path(&vault_path) {
-        eprintln!("Vault validation failed: {error}");
-        std::process::exit(1);
-    }
-
-    // Step 2: Validate mount point.
-    let mount_path = std::path::Path::new(&mount_point);
-
-    if !mount_path.is_dir() {
-        eprintln!("Mount point must be an existing directory.");
-        std::process::exit(1);
-    }
-
-    // Step 3: Read vault metadata.
-    let metadata_bytes = match std::fs::read(path.join("metadata.bin")) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("Could not read vault metadata: {error}");
-            std::process::exit(1);
-        }
-    };
-
-    let metadata: VaultMetadata =
-        match bincode::deserialize(&metadata_bytes) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                eprintln!("Invalid vault metadata: {error}");
-                std::process::exit(1);
+            if path.exists() {
+                return Err("Vault already exists.".to_string());
             }
-        };
 
-    if metadata.version != 1 || metadata.salt.len() != 16 {
-        eprintln!("Unsupported or invalid vault metadata.");
-        std::process::exit(1);
-    }
+            let password = cli::prompt_master_password()?;
 
-    // Step 4: Ask for master password.
-    let password = match cli::prompt_master_password() {
-        Ok(password) if !password.is_empty() => password,
-        Ok(_) => {
-            eprintln!("Password cannot be empty.");
-            std::process::exit(1);
-        }
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-    };
-
-    // Step 5: Derive master key using Argon2id.
-    let master_key = match derive_master_key(
-        password.as_bytes(),
-        &metadata.salt,
-    ) {
-        Ok(key) => key,
-        Err(error) => {
-            eprintln!("Key derivation failed: {error}");
-            std::process::exit(1);
-        }
-    };
-
-    drop(password);
-
-    // Step 6: Recover the ML-KEM-768 key pair.
-    let (public_key, private_key) = match load_vault_keys(
-        path,
-        master_key.as_slice(),
-    ) {
-        Ok(keys) => keys,
-        Err(error) => {
-            eprintln!("Vault unlocking failed: {error}");
-            std::process::exit(1);
-        }
-    };
-
-    println!("Vault unlocked successfully!");
-    println!("Recovered public key length: {} bytes", public_key.len());
-
-    // Step 7: Start FUSE.
-    println!("Starting QuantumVault filesystem...");
-    println!("Vault: {}", vault_path);
-    println!("Mount point: {}", mount_point);
-
-    let mut config = Config::default();
-
-    config.mount_options.push(
-        MountOption::FSName("QuantumVault".to_string()),
-    );
-
-    
-let filesystem = match QuantumVaultFS::new(
-    path.to_path_buf(),
-    public_key,
-    private_key,
-) {
-    Ok(fs) => fs,
-    Err(error) => {
-        eprintln!("Vault initialization failed: {error}");
-        std::process::exit(1);
-    }
-};
-
-if let Err(error) = fuser::mount(
-    filesystem,
-    mount_path,
-    &config,
-) {
-    eprintln!("Mount failed: {error}");
-    std::process::exit(1);
-}
-}
-
-    VaultCommand::Umount { mount_point } => {
-        match cli::unmount_filesystem(&mount_point) {
-            Ok(()) => {
-                println!("QuantumVault unmounted successfully!");
+            if password.is_empty() {
+                return Err("Password cannot be empty.".to_string());
             }
-            Err(e) => {
-                eprintln!("Unmount failed: {}", e);
-                std::process::exit(1);
+
+            let master_key = initialize_vault(path, password.as_bytes())
+                .map_err(|e| format!("Vault initialization failed: {e}"))?;
+
+            // Password is zeroized when it leaves this scope.
+            drop(password);
+
+            store_vault_keys(path, master_key.as_slice())
+                .map_err(|e| format!("Vault key storage failed: {e}"))?;
+
+            println!("QuantumVault initialized successfully!");
+            println!("Vault location: {}", vault_path);
+        }
+
+        VaultCommand::Mount {
+            vault_path,
+            mount_point,
+        } => {
+            let path = std::path::Path::new(&vault_path);
+
+            cli::validate_vault_path(&vault_path)
+                .map_err(|e| format!("Vault validation failed: {e}"))?;
+
+            let mount_path = std::path::Path::new(&mount_point);
+
+            if !mount_path.is_dir() {
+                return Err("Mount point must be an existing directory.".to_string());
             }
+
+            let metadata_bytes = std::fs::read(path.join("metadata.bin"))
+                .map_err(|e| format!("Could not read vault metadata: {e}"))?;
+
+            let metadata: VaultMetadata = bincode::deserialize(&metadata_bytes)
+                .map_err(|e| format!("Invalid vault metadata: {e}"))?;
+
+            if metadata.version != 1 || metadata.salt.len() != 16 {
+                return Err("Unsupported or invalid vault metadata.".to_string());
+            }
+
+            let password = cli::prompt_master_password()?;
+
+            if password.is_empty() {
+                return Err("Password cannot be empty.".to_string());
+            }
+
+            let master_key = derive_master_key(password.as_bytes(), &metadata.salt)
+                .map_err(|e| format!("Key derivation failed: {e}"))?;
+
+            drop(password);
+
+            let (public_key, private_key) = load_vault_keys(path, master_key.as_slice())
+                .map_err(|e| format!("Vault unlocking failed: {e}"))?;
+
+            println!("Vault unlocked successfully!");
+            println!("Recovered public key length: {} bytes", public_key.len());
+
+            println!("Starting QuantumVault filesystem...");
+            println!("Vault: {}", vault_path);
+            println!("Mount point: {}", mount_point);
+
+            let mut config = Config::default();
+
+            config
+                .mount_options
+                .push(MountOption::FSName("QuantumVault".to_string()));
+
+            let filesystem = QuantumVaultFS::new(path.to_path_buf(), public_key, private_key)
+                .map_err(|e| format!("Vault initialization failed: {e}"))?;
+
+            fuser::mount(filesystem, mount_path, &config)
+                .map_err(|e| format!("Mount failed: {e}"))?;
+        }
+
+        VaultCommand::Umount { mount_point } => {
+            cli::unmount_filesystem(&mount_point).map_err(|e| format!("Unmount failed: {e}"))?;
+
+            println!("QuantumVault unmounted successfully!");
         }
     }
-}
+
+    Ok(())
 }

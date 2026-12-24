@@ -1,4 +1,3 @@
-
 use crate::ffi;
 
 #[derive(Debug, PartialEq)]
@@ -53,11 +52,24 @@ impl SecretBytes {
             locked: 0,
         };
 
-        let status = unsafe {
-            ffi::secure_buffer_alloc(&mut buffer, size)
-        };
+        let status = unsafe { ffi::secure_buffer_alloc(&mut buffer, size) };
 
         if status != 0 {
+            return Err(CryptoError::SecureMemoryAllocationFailed);
+        }
+
+        // Validate the C allocation before creating Rust slices.
+        let valid = !buffer.data.is_null()
+            && buffer.size == size
+            && buffer.allocated_size >= buffer.size
+            && buffer.allocated_size > 0
+            && buffer.locked == 1;
+
+        if !valid {
+            unsafe {
+                ffi::secure_buffer_release(&mut buffer);
+            }
+
             return Err(CryptoError::SecureMemoryAllocationFailed);
         }
 
@@ -66,22 +78,12 @@ impl SecretBytes {
 
     // Access sensitive data as an immutable slice.
     pub fn as_slice(&self) -> &[u8] {
-        unsafe {
-            std::slice::from_raw_parts(
-                self.buffer.data as *const u8,
-                self.buffer.size,
-            )
-        }
+        unsafe { std::slice::from_raw_parts(self.buffer.data as *const u8, self.buffer.size) }
     }
 
     // Access sensitive data as a mutable slice.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                self.buffer.data as *mut u8,
-                self.buffer.size,
-            )
-        }
+        unsafe { std::slice::from_raw_parts_mut(self.buffer.data as *mut u8, self.buffer.size) }
     }
 
     // Return the currently visible buffer size.
@@ -96,10 +98,7 @@ impl SecretBytes {
 
     // Reduce visible length and wipe the unused region.
     // The original allocation size remains unchanged.
-    pub fn truncate(
-        &mut self,
-        new_len: usize,
-    ) -> Result<(), CryptoError> {
+    pub fn truncate(&mut self, new_len: usize) -> Result<(), CryptoError> {
         if new_len > self.buffer.size {
             return Err(CryptoError::InvalidLength);
         }
@@ -107,13 +106,8 @@ impl SecretBytes {
         let remaining = self.buffer.size - new_len;
 
         if remaining > 0 {
-            let status = unsafe {
-                ffi::secure_buffer_wipe_region(
-                    &mut self.buffer,
-                    new_len,
-                    remaining,
-                )
-            };
+            let status =
+                unsafe { ffi::secure_buffer_wipe_region(&mut self.buffer, new_len, remaining) };
 
             check_status(status)?;
         }
@@ -151,18 +145,10 @@ pub struct MlKem768Encapsulation {
 }
 
 // Retrieve ML-KEM-768 buffer sizes.
-pub fn mlkem768_get_sizes(
-) -> Result<(usize, usize, usize, usize), CryptoError> {
+pub fn mlkem768_get_sizes() -> Result<(usize, usize, usize, usize), CryptoError> {
     let (mut pk, mut sk, mut ct, mut ss) = (0, 0, 0, 0);
 
-    let status = unsafe {
-        ffi::crypto_mlkem768_get_sizes(
-            &mut pk,
-            &mut sk,
-            &mut ct,
-            &mut ss,
-        )
-    };
+    let status = unsafe { ffi::crypto_mlkem768_get_sizes(&mut pk, &mut sk, &mut ct, &mut ss) };
 
     check_status(status)?;
 
@@ -196,9 +182,7 @@ pub fn mlkem768_keypair() -> Result<MlKem768KeyPair, CryptoError> {
 }
 
 // Encapsulate using the recipient's public key.
-pub fn mlkem768_encapsulate(
-    public_key: &[u8],
-) -> Result<MlKem768Encapsulation, CryptoError> {
+pub fn mlkem768_encapsulate(public_key: &[u8]) -> Result<MlKem768Encapsulation, CryptoError> {
     let (pk_len, _, ct_len, ss_len) = mlkem768_get_sizes()?;
 
     if public_key.len() != pk_len {
@@ -283,14 +267,10 @@ mod tests {
     fn test_encapsulation_and_decapsulation() {
         let keypair = mlkem768_keypair().unwrap();
 
-        let encapsulation =
-            mlkem768_encapsulate(&keypair.public_key).unwrap();
+        let encapsulation = mlkem768_encapsulate(&keypair.public_key).unwrap();
 
-        let recovered_secret = mlkem768_decapsulate(
-            &encapsulation.ciphertext,
-            &keypair.secret_key,
-        )
-        .unwrap();
+        let recovered_secret =
+            mlkem768_decapsulate(&encapsulation.ciphertext, &keypair.secret_key).unwrap();
 
         assert_eq!(
             encapsulation.shared_secret.as_slice(),
@@ -302,33 +282,23 @@ mod tests {
     fn test_invalid_public_key_length() {
         let result = mlkem768_encapsulate(&[0u8; 10]);
 
-        assert!(matches!(
-            result,
-            Err(CryptoError::InvalidLength)
-        ));
+        assert!(matches!(result, Err(CryptoError::InvalidLength)));
     }
 
     #[test]
     fn test_invalid_ciphertext_length() {
         let keypair = mlkem768_keypair().unwrap();
 
-        let result =
-            mlkem768_decapsulate(&[0u8; 10], &keypair.secret_key);
+        let result = mlkem768_decapsulate(&[0u8; 10], &keypair.secret_key);
 
-        assert!(matches!(
-            result,
-            Err(CryptoError::InvalidLength)
-        ));
+        assert!(matches!(result, Err(CryptoError::InvalidLength)));
     }
 
     #[test]
     fn test_zero_size_allocation_rejected() {
         let result = SecretBytes::try_new(0);
 
-        assert!(matches!(
-            result,
-            Err(CryptoError::InvalidLength)
-        ));
+        assert!(matches!(result, Err(CryptoError::InvalidLength)));
     }
 
     #[test]
@@ -351,9 +321,7 @@ mod tests {
             ffi::secure_buffer_wipe(&mut buffer.buffer);
         }
 
-        assert!(
-            buffer.as_slice().iter().all(|&byte| byte == 0)
-        );
+        assert!(buffer.as_slice().iter().all(|&byte| byte == 0));
     }
 
     #[test]
@@ -378,7 +346,20 @@ mod tests {
         buffer.truncate(16).unwrap();
 
         assert_eq!(buffer.len(), 16);
+
+        // The remaining visible bytes must be preserved.
         assert!(buffer.as_slice().iter().all(|&b| b == 0xAA));
+
+        // Inspect the allocated memory to verify the truncated
+        // portion was actually wiped.
+        let allocated = unsafe {
+            std::slice::from_raw_parts(
+                buffer.buffer.data as *const u8,
+                buffer.buffer.allocated_size,
+            )
+        };
+
+        assert!(allocated[16..32].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -387,9 +368,6 @@ mod tests {
 
         let result = buffer.truncate(32);
 
-        assert!(matches!(
-            result,
-            Err(CryptoError::InvalidLength)
-        ));
+        assert!(matches!(result, Err(CryptoError::InvalidLength)));
     }
 }

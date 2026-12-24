@@ -17,32 +17,24 @@ pub fn parse_arguments() -> Result<VaultCommand, String> {
     let args: Vec<String> = std::env::args().collect();
 
     match args.get(1).map(String::as_str) {
-        Some("init") if args.len() == 3 => {
-            Ok(VaultCommand::Init {
-                vault_path: args[2].clone(),
-            })
-        }
+        Some("init") if args.len() == 3 => Ok(VaultCommand::Init {
+            vault_path: args[2].clone(),
+        }),
 
-        Some("mount") if args.len() == 4 => {
-            Ok(VaultCommand::Mount {
-                vault_path: args[2].clone(),
-                mount_point: args[3].clone(),
-            })
-        }
+        Some("mount") if args.len() == 4 => Ok(VaultCommand::Mount {
+            vault_path: args[2].clone(),
+            mount_point: args[3].clone(),
+        }),
 
-        Some("umount") if args.len() == 3 => {
-            Ok(VaultCommand::Umount {
-                mount_point: args[2].clone(),
-            })
-        }
+        Some("umount") if args.len() == 3 => Ok(VaultCommand::Umount {
+            mount_point: args[2].clone(),
+        }),
 
-        _ => Err(
-            "Usage:\n\
+        _ => Err("Usage:\n\
              quantumvault init <vault_path>\n\
              quantumvault mount <vault_path> <mount_point>\n\
              quantumvault umount <mount_point>"
-                .to_string()
-        ),
+            .to_string()),
     }
 }
 
@@ -64,11 +56,10 @@ pub fn validate_vault_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn prompt_master_password() -> Result<String, String> {
-    rpassword::prompt_password(
-        "Enter QuantumVault master password: "
-    )
-    .map_err(|e| format!("Password input failed: {e}"))
+pub fn prompt_master_password() -> Result<zeroize::Zeroizing<String>, String> {
+    rpassword::prompt_password("Enter QuantumVault master password: ")
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| format!("Password input failed: {e}"))
 }
 
 pub fn unmount_filesystem(mount_point: &str) -> Result<(), String> {

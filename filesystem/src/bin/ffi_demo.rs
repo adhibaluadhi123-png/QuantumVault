@@ -5,9 +5,7 @@ unsafe extern "C" {
 }
 
 fn main() {
-    let result = unsafe {
-        add_numbers(10, 20)
-    };
+    let result = unsafe { add_numbers(10, 20) };
 
     println!("Result from C function: {}", result);
 }
@@ -18,27 +16,21 @@ mod tests {
 
     #[test]
     fn test_c_add_numbers() {
-        let result = unsafe {
-            add_numbers(10, 20)
-        };
+        let result = unsafe { add_numbers(10, 20) };
 
         assert_eq!(result, 30);
     }
 
     #[test]
     fn test_negative_numbers() {
-        let result = unsafe {
-            add_numbers(-5, 2)
-        };
+        let result = unsafe { add_numbers(-5, 2) };
 
         assert_eq!(result, -3);
     }
 
     #[test]
     fn test_zero_values() {
-        let result = unsafe {
-            add_numbers(0, 0)
-        };
+        let result = unsafe { add_numbers(0, 0) };
 
         assert_eq!(result, 0);
     }

@@ -42,29 +42,18 @@ unsafe extern "C" {
         secret_key_len: usize,
     ) -> c_int;
 
-    pub fn crypto_secure_cleanse(
-        data: *mut c_uchar,
-        len: usize,
-    );
+    pub fn crypto_secure_cleanse(data: *mut c_uchar, len: usize);
 
     // Secure memory allocation and cleanup.
-    pub fn secure_buffer_alloc(
+    pub fn secure_buffer_alloc(buffer: *mut SecureBuffer, size: usize) -> c_int;
+
+    pub fn secure_buffer_wipe(buffer: *mut SecureBuffer);
+
+    pub fn secure_buffer_wipe_region(
         buffer: *mut SecureBuffer,
-        size: usize,
+        offset: usize,
+        length: usize,
     ) -> c_int;
 
-    pub fn secure_buffer_wipe(
-        buffer: *mut SecureBuffer,
-    );
-    
-    pub fn secure_buffer_wipe_region(
-    buffer: *mut SecureBuffer,
-    offset: usize,
-    length: usize,
-) -> c_int;
-
-    pub fn secure_buffer_release(
-        buffer: *mut SecureBuffer,
-    );
+    pub fn secure_buffer_release(buffer: *mut SecureBuffer);
 }
-

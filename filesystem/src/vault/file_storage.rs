@@ -1,19 +1,14 @@
-
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rand::{rngs::OsRng, RngCore};
+use rand::{RngCore, rngs::OsRng};
 
 use crate::encrypted_file::EncryptedFile;
 use crate::encryption::{decrypt_data_secure, encrypt_data};
 use crate::key_derivation::derive_encryption_key;
-use crate::safe::{
-    mlkem768_decapsulate,
-    mlkem768_encapsulate,
-    SecretBytes,
-};
+use crate::safe::{SecretBytes, mlkem768_decapsulate, mlkem768_encapsulate};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -37,33 +32,23 @@ pub fn store_encrypted_file(
     public_key: &[u8],
 ) -> Result<(), FileStorageError> {
     // Generate a fresh ML-KEM shared secret.
-    let encapsulation = mlkem768_encapsulate(public_key)
-        .map_err(|e| FileStorageError::Crypto(format!("{e:?}")))?;
+    let encapsulation =
+        mlkem768_encapsulate(public_key).map_err(|e| FileStorageError::Crypto(format!("{e:?}")))?;
 
     // Generate a fresh HKDF salt.
     let mut salt = [0u8; 32];
     OsRng.fill_bytes(&mut salt);
 
     // Derive the AES-256 encryption key.
-    let encryption_key = derive_encryption_key(
-        encapsulation.shared_secret.as_slice(),
-        &salt,
-    )
-    .map_err(|e| FileStorageError::Crypto(e.to_string()))?;
+    let encryption_key = derive_encryption_key(encapsulation.shared_secret.as_slice(), &salt)
+        .map_err(|e| FileStorageError::Crypto(e.to_string()))?;
 
     // Encrypt the file contents.
-    let encrypted_data = encrypt_data(
-        encryption_key.as_slice(),
-        plaintext,
-    )
-    .map_err(|e| FileStorageError::Crypto(e.to_string()))?;
+    let encrypted_data = encrypt_data(encryption_key.as_slice(), plaintext)
+        .map_err(|e| FileStorageError::Crypto(e.to_string()))?;
 
     // Build the serialized encrypted-file structure.
-    let encrypted_file = EncryptedFile::new(
-        encapsulation.ciphertext,
-        salt,
-        encrypted_data,
-    );
+    let encrypted_file = EncryptedFile::new(encapsulation.ciphertext, salt, encrypted_data);
 
     let serialized = encrypted_file
         .to_bytes()
@@ -75,9 +60,7 @@ pub fn store_encrypted_file(
 
     let filename = path
         .file_name()
-        .ok_or_else(|| FileStorageError::InvalidData(
-            "Invalid storage path".to_string()
-        ))?
+        .ok_or_else(|| FileStorageError::InvalidData("Invalid storage path".to_string()))?
         .to_string_lossy();
 
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -126,13 +109,13 @@ pub fn load_encrypted_file(
 
     if !file_metadata.is_file() {
         return Err(FileStorageError::InvalidData(
-            "Storage path is not a regular file".to_string()
+            "Storage path is not a regular file".to_string(),
         ));
     }
 
     if file_metadata.len() > MAX_ENCRYPTED_FILE_SIZE {
         return Err(FileStorageError::InvalidData(
-            "Encrypted file exceeds the maximum supported size".to_string()
+            "Encrypted file exceeds the maximum supported size".to_string(),
         ));
     }
 
@@ -141,27 +124,17 @@ pub fn load_encrypted_file(
         .map_err(|e| FileStorageError::InvalidData(format!("{e:?}")))?;
 
     // Recover the shared secret using the vault's private key.
-    let shared_secret = mlkem768_decapsulate(
-        &encrypted_file.kem_ciphertext,
-        secret_key,
-    )
-    .map_err(|e| FileStorageError::Crypto(format!("{e:?}")))?;
+    let shared_secret = mlkem768_decapsulate(&encrypted_file.kem_ciphertext, secret_key)
+        .map_err(|e| FileStorageError::Crypto(format!("{e:?}")))?;
 
     // Re-derive the AES key.
-    let encryption_key = derive_encryption_key(
-        shared_secret.as_slice(),
-        &encrypted_file.salt,
-    )
-    .map_err(|e| FileStorageError::Crypto(e.to_string()))?;
+    let encryption_key = derive_encryption_key(shared_secret.as_slice(), &encrypted_file.salt)
+        .map_err(|e| FileStorageError::Crypto(e.to_string()))?;
 
     // Authenticate and decrypt into secure memory.
-    decrypt_data_secure(
-        encryption_key.as_slice(),
-        &encrypted_file.encrypted_data,
-    )
-    .map_err(FileStorageError::Crypto)
+    decrypt_data_secure(encryption_key.as_slice(), &encrypted_file.encrypted_data)
+        .map_err(FileStorageError::Crypto)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -192,23 +165,17 @@ mod tests {
         let path = test_file_path("roundtrip");
         let plaintext = b"QuantumVault encrypted file test";
 
-        store_encrypted_file(
-            &path,
-            plaintext,
-            &keypair.public_key,
-        )
-        .unwrap();
+        store_encrypted_file(&path, plaintext, &keypair.public_key).unwrap();
 
         // The stored file must not contain the plaintext.
         let stored_bytes = fs::read(&path).unwrap();
-        assert!(!stored_bytes.windows(plaintext.len())
-            .any(|window| window == plaintext));
+        assert!(
+            !stored_bytes
+                .windows(plaintext.len())
+                .any(|window| window == plaintext)
+        );
 
-        let decrypted = load_encrypted_file(
-            &path,
-            &keypair.secret_key,
-        )
-        .unwrap();
+        let decrypted = load_encrypted_file(&path, &keypair.secret_key).unwrap();
 
         assert_eq!(decrypted.as_slice(), plaintext);
 
@@ -223,17 +190,9 @@ mod tests {
         let path = test_file_path("wrong_key");
         let plaintext = b"Confidential QuantumVault data";
 
-        store_encrypted_file(
-            &path,
-            plaintext,
-            &correct_keypair.public_key,
-        )
-        .unwrap();
+        store_encrypted_file(&path, plaintext, &correct_keypair.public_key).unwrap();
 
-        let result = load_encrypted_file(
-            &path,
-            &wrong_keypair.secret_key,
-        );
+        let result = load_encrypted_file(&path, &wrong_keypair.secret_key);
 
         assert!(result.is_err());
 
@@ -247,12 +206,7 @@ mod tests {
         let path = test_file_path("corrupted");
         let plaintext = b"Data that must be protected";
 
-        store_encrypted_file(
-            &path,
-            plaintext,
-            &keypair.public_key,
-        )
-        .unwrap();
+        store_encrypted_file(&path, plaintext, &keypair.public_key).unwrap();
 
         let mut stored_bytes = fs::read(&path).unwrap();
 
@@ -262,10 +216,7 @@ mod tests {
 
         fs::write(&path, &stored_bytes).unwrap();
 
-        let result = load_encrypted_file(
-            &path,
-            &keypair.secret_key,
-        );
+        let result = load_encrypted_file(&path, &keypair.secret_key);
 
         assert!(result.is_err());
 

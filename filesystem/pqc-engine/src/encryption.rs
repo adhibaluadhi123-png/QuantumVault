@@ -1,11 +1,10 @@
-use serde::{Deserialize, Serialize};
 use aes_gcm::{
+    Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
-    Aes256Gcm,
-    Nonce,
 };
+use serde::{Deserialize, Serialize};
 
-use rand::{rngs::OsRng, RngCore};
+use rand::{RngCore, rngs::OsRng};
 
 const NONCE_LENGTH: usize = 12;
 
@@ -16,14 +15,9 @@ pub struct EncryptedData {
 }
 
 // AES-256-GCM encryption
-pub fn encrypt_data(
-    key: &[u8],
-    plaintext: &[u8],
-) -> Result<EncryptedData, &'static str> {
-
+pub fn encrypt_data(key: &[u8], plaintext: &[u8]) -> Result<EncryptedData, &'static str> {
     // Initialize AES-256-GCM using the 32-byte key.
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|_| "Invalid AES-256 key length")?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "Invalid AES-256 key length")?;
 
     // Generate a fresh cryptographically secure nonce.
     let mut nonce_bytes = [0u8; NONCE_LENGTH];
@@ -43,14 +37,9 @@ pub fn encrypt_data(
 }
 
 // AES-256-GCM decryption
-pub fn decrypt_data(
-    key: &[u8],
-    encrypted_data: &EncryptedData,
-) -> Result<Vec<u8>, &'static str> {
-
+pub fn decrypt_data(key: &[u8], encrypted_data: &EncryptedData) -> Result<Vec<u8>, &'static str> {
     // Initialize AES-256-GCM.
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|_| "Invalid AES-256 key length")?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "Invalid AES-256 key length")?;
 
     let nonce = Nonce::from_slice(&encrypted_data.nonce);
 
@@ -62,13 +51,11 @@ pub fn decrypt_data(
     Ok(plaintext)
 }
 
-
 /// Decrypt encrypted data directly into locked secure memory.
 pub fn decrypt_data_secure(
     key: &[u8],
     encrypted_data: &EncryptedData,
 ) -> Result<crate::safe::SecretBytes, String> {
-
     use aes_gcm::aead::AeadInPlace;
 
     const TAG_LENGTH: usize = 16;
@@ -77,17 +64,13 @@ pub fn decrypt_data_secure(
         return Err("Invalid ciphertext length".to_string());
     }
 
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|_| "Invalid AES-256 key length".to_string())?;
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|_| "Invalid AES-256 key length".to_string())?;
 
-    let ciphertext_length =
-        encrypted_data.ciphertext.len() - TAG_LENGTH;
+    let ciphertext_length = encrypted_data.ciphertext.len() - TAG_LENGTH;
 
     // Allocate secure memory for ciphertext.
-    let mut secure_buffer =
-        crate::safe::SecretBytes::try_new(
-            encrypted_data.ciphertext.len()
-        )
+    let mut secure_buffer = crate::safe::SecretBytes::try_new(encrypted_data.ciphertext.len())
         .map_err(|e| format!("Secure memory allocation failed: {e:?}"))?;
 
     // Copy ciphertext into locked memory.
@@ -95,23 +78,16 @@ pub fn decrypt_data_secure(
         .as_mut_slice()
         .copy_from_slice(&encrypted_data.ciphertext);
 
-    let (ciphertext, tag_bytes) =
-        secure_buffer.as_mut_slice()
-            .split_at_mut(ciphertext_length);
+    let (ciphertext, tag_bytes) = secure_buffer.as_mut_slice().split_at_mut(ciphertext_length);
 
     let tag = aes_gcm::Tag::clone_from_slice(tag_bytes);
 
     let nonce = Nonce::from_slice(&encrypted_data.nonce);
 
     // Decrypt directly inside secure memory.
-    cipher.decrypt_in_place_detached(
-        nonce,
-        b"",
-        ciphertext,
-        &tag,
-    ).map_err(|_| {
-        "Decryption or authentication failed".to_string()
-    })?;
+    cipher
+        .decrypt_in_place_detached(nonce, b"", ciphertext, &tag)
+        .map_err(|_| "Decryption or authentication failed".to_string())?;
 
     // Remove the authentication-tag region from the visible buffer.
     secure_buffer
@@ -120,7 +96,7 @@ pub fn decrypt_data_secure(
 
     Ok(secure_buffer)
 }
-  
+
 #[cfg(test)]
 mod tests {
     use super::*;

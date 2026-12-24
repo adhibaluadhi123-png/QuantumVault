@@ -1,6 +1,5 @@
-
-use serde::{Deserialize, Serialize};
 use crate::encryption::EncryptedData;
+use serde::{Deserialize, Serialize};
 
 // Current encrypted file format version.
 pub const FORMAT_VERSION: u8 = 1;
@@ -31,11 +30,7 @@ pub enum EncryptedFileError {
 }
 
 impl EncryptedFile {
-    pub fn new(
-        kem_ciphertext: Vec<u8>,
-        salt: [u8; 32],
-        encrypted_data: EncryptedData,
-    ) -> Self {
+    pub fn new(kem_ciphertext: Vec<u8>, salt: [u8; 32], encrypted_data: EncryptedData) -> Self {
         Self {
             version: FORMAT_VERSION,
             kem_ciphertext,
@@ -56,8 +51,7 @@ impl EncryptedFile {
             ));
         }
 
-        bincode::serialize(self)
-            .map_err(|e| EncryptedFileError::Serialization(e.to_string()))
+        bincode::serialize(self).map_err(|e| EncryptedFileError::Serialization(e.to_string()))
     }
 
     // Reconstruct an encrypted file structure from bytes.
@@ -90,11 +84,7 @@ mod tests {
             ciphertext: vec![10, 20, 30, 40, 50, 60],
         };
 
-        EncryptedFile::new(
-            vec![5u8; 1088],
-            [2u8; 32],
-            encrypted_data,
-        )
+        EncryptedFile::new(vec![5u8; 1088], [2u8; 32], encrypted_data)
     }
 
     #[test]
@@ -121,11 +111,7 @@ mod tests {
             ciphertext: vec![10, 20, 30],
         };
 
-        let file = EncryptedFile::new(
-            vec![5u8; 100],
-            [2u8; 32],
-            encrypted_data,
-        );
+        let file = EncryptedFile::new(vec![5u8; 100], [2u8; 32], encrypted_data);
 
         assert!(matches!(
             file.to_bytes(),
